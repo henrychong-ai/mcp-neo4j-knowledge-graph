@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.3] - 2026-12-12
+
+### Security
+
+- Update the build toolchain to [pnpm 10.34.10](https://github.com/pnpm/pnpm/releases/tag/v10.34.10), which patches its bundled `cross-spawn` and hardens lockfile parsing.
+
 ## [2.11.2] - 2026-12-12
 
 ### Changed
