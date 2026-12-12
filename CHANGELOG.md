@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.1] - 2026-12-12
+
+### Security
+
+- Raise the `hono` and `@hono/node-server` override floors to 4.13.16 and 2.1.6. The lockfile resolves 4.13.24 and 2.1.11.
+- Raise the `follow-redirects` override floor to 1.16.2 for [GHSA-mrwp-f3q8-3g9p](https://github.com/advisories/GHSA-mrwp-f3q8-3g9p). The lockfile resolves 1.16.3.
+- Patch [GHSA-m6qr-m48x-3xhh](https://github.com/advisories/GHSA-m6qr-m48x-3xhh) on both `cross-spawn` major lines. The lockfile resolves 6.0.10 and 7.1.2.
+
+### Changed
+
+- Update the MCP SDK to 1.32.2, Axios to 1.22.0, dotenv to 18.0.10, lru-cache to 11.5.4 and the Neo4j driver to 6.3.2.
+- Update Biome to 2.6.9, Node 24 types to 24.19.4, Vitest and its coverage provider to 5.1.2, lint-staged to 17.6.3, Oxlint to 1.96.0 and Vite to 7.3.8.
+- Refresh the in-range transitive updates from the maintenance PRs.
+
 ## [2.11.0] - 2026-10-21
 
 Dependency release. No tool, option or environment-variable change. 2.10.2 was never tagged or published; this release includes its changes.
