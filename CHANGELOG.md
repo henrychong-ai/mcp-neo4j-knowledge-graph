@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.2] - 2026-12-12
+
+### Changed
+
+- Update lru-cache to 11.6.0, Biome to 2.6.10, lint-staged to 17.7.0, Oxlint to 1.97.0 and pnpm to 10.34.9.
+- Use the TypeScript declarations shipped with node-cron.
+- Pin workflow actions to the verified commits for their current release tags.
+
 ## [2.11.1] - 2026-12-12
 
 ### Security
