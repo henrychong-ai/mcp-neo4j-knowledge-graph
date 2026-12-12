@@ -71,7 +71,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
-    "@types/node": "^24.19.4",
+    "@types/node": "^24.19.5",
     "@vitest/coverage-v8": "^5.1.2",
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0",
