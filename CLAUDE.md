@@ -44,7 +44,7 @@ This repository is public. Maintainer-only operational notes, when present, are 
 | --------------- | ---------------------------------- |
 | Runtime         | Node.js >=24 LTS                   |
 | Language        | TypeScript 6.0 (`typescript@~6.0`), ES2024 target |
-| Package Manager | pnpm                               |
+| Package Manager | pnpm 12 (pinned in `packageManager`; settings in `pnpm-workspace.yaml`) |
 | Database        | Neo4j 5.13+ (Community/Enterprise) |
 | Protocol        | MCP SDK                            |
 | Validation      | Zod                                |
@@ -753,7 +753,14 @@ See `CHANGELOG.md` for complete history.
 
 ## Dependency Maintenance
 
-**pnpm overrides do NOT apply to auto-installed peers (v2.8.1 landmine).** `vite` arrives only as an auto-installed peer of `vitest` (`autoInstallPeers: true`), so a `pnpm.overrides.vite` entry is silently ignored — resolution stays put even after deleting `pnpm-lock.yaml` and purging the pnpm metadata cache. Any transitive that reaches the tree only as an auto-installed peer must be declared as a **direct devDependency** for its override to bind. Symptom: an override that "does nothing" while every other override in the same block applies correctly.
+**pnpm settings live in `pnpm-workspace.yaml`.** From version 11, pnpm ignores the `pnpm` field in `package.json` and reads only registry and authentication settings from `.npmrc`, so an override or setting added in either place does nothing. pnpm 12 fails on a key that it does not recognise in `pnpm-workspace.yaml`.
+
+- **Version pin:** pnpm stays on 12.22.0, the version in Dependabot's image, because Dependabot's npm jobs fail on any other pnpm 12 version ([dependabot-core#17187](https://github.com/dependabot/dependabot-core/issues/17187)). Move the pin when that image moves, or freely once the issue is fixed.
+- **Install scripts:** a dependency with an install script fails the install until `allowBuilds` lists it. `esbuild` is `false`: its script is not needed.
+- **Release age:** pnpm avoids resolving a version published in the last 24 hours (its default `minimumReleaseAge`).
+- **`pnpm-lock.yaml` holds two YAML documents.** The first pins pnpm's own binaries; the project's dependencies are in the last. A tool that reads the file must load every document.
+
+**pnpm 10 overrides did NOT apply to auto-installed peers (v2.8.1 landmine; pnpm 12.22.0 applies them).** `vite` arrives only as an auto-installed peer of `vitest` (`autoInstallPeers: true`), so a `pnpm.overrides.vite` entry is silently ignored — resolution stays put even after deleting `pnpm-lock.yaml` and purging the pnpm metadata cache. Any transitive that reaches the tree only as an auto-installed peer must be declared as a **direct devDependency** for its override to bind. Symptom: an override that "does nothing" while every other override in the same block applies correctly.
 
 **Transitive advisories are mostly unreachable here.** `hono`, `@hono/node-server`, `express`, and `body-parser` come via the MCP SDK's HTTP stack; `src/index.ts` uses `StdioServerTransport` only and never loads them. Patch them to keep the Dependabot list actionable, but they are not runtime exposure. `axios` (embeddings + reranker) and `fast-uri` (via `ajv`, schema validation) **are** runtime-reachable — treat those advisories as material.
 
@@ -763,7 +770,7 @@ See `CHANGELOG.md` for complete history.
 
 **Bound the top of EVERY override, not just the ones that bit you.** As of v2.8.2 every entry in the block carries a `<MAJOR+1` ceiling. An unbounded `>=X` floor is a standing invitation for `pnpm update` to float a transitive across a major boundary with no error (the sibling-repo `undici` 7→8 incident). Floor for the advisory, ceiling for the blast radius.
 
-**An override that rewrites a DIRECT dependency's specifier desyncs the lockfile importer under `pnpm update` (v2.8.2 landmine).** `vite` is both a direct devDependency (`^7.3.6`, declared so its override binds) and an override target (`>=7.3.6 <8`). `pnpm update` refreshed the resolved versions but left the importer specifier recorded as `^7.3.6`, so the very next `pnpm install --frozen-lockfile` failed with `specifiers in the lockfile don't match specifiers in package.json: vite (lockfile: ^7.3.6, manifest: >=7.3.6 <8)` — i.e. green locally, red in CI. A plain `pnpm install` reconciles it. This is the concrete mechanism behind the rule below; it only shows up when a package is simultaneously a direct dep and an override target.
+**An override that rewrites a DIRECT dependency's specifier desyncs the lockfile importer under `pnpm update` (v2.8.2 landmine; seen on pnpm 10, not on 12.22.0).** `vite` is both a direct devDependency (`^7.3.6`, declared so its override binds) and an override target (`>=7.3.6 <8`). `pnpm update` refreshed the resolved versions but left the importer specifier recorded as `^7.3.6`, so the very next `pnpm install --frozen-lockfile` failed with `specifiers in the lockfile don't match specifiers in package.json: vite (lockfile: ^7.3.6, manifest: >=7.3.6 <8)` — i.e. green locally, red in CI. A plain `pnpm install` reconciles it. This is the concrete mechanism behind the rule below; it only shows up when a package is simultaneously a direct dep and an override target.
 
 After any override change, regenerate the lockfile and confirm with `pnpm install --frozen-lockfile` — `pnpm update` alone leaves drift that `pnpm run check` does not catch.
 

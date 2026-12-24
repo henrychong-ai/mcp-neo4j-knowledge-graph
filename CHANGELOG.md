@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.5] - 2026-12-24
+
+Build toolchain release. The server's code and resolved dependencies are unchanged from 2.11.4.
+
+### Changed
+
+- Update the build toolchain from pnpm 10.34.10 to 12.22.0, the version that Dependabot runs. The pnpm settings move from `package.json` and `.npmrc` to `pnpm-workspace.yaml`, with the same overrides and the same policy of running no dependency install scripts.
+- `pnpm-lock.yaml` gains a leading document that pins pnpm's own binaries.
+- The README installs the package with `pnpm add`.
+
 ## [2.11.4] - 2026-12-24
 
 Dependency release. No tool, option or environment-variable change.

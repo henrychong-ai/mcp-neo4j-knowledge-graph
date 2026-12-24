@@ -1,6 +1,6 @@
 {
   "name": "@henrychong-ai/mcp-neo4j-knowledge-graph",
-  "version": "2.11.4",
+  "version": "2.11.5",
   "description": "Neo4j-based knowledge graph MCP server with temporal versioning and semantic search",
   "license": "MIT",
   "author": "Henry Chong <henry@henrychong.ai>",
@@ -82,29 +82,9 @@
     "vite": "^8.4.5",
     "vitest": "^5.1.2"
   },
-  "packageManager": "pnpm@10.34.10+sha512.d3f54fd81d194586d220d5aeb3989e627aa3cd0ad8a26162bae2a4a6e0a4178d5e99056d8d33f63034b0633da942c7f59f843baba3716a9837a826c9aaa01e4a",
+  "packageManager": "pnpm@12.22.0+sha512.894940a3d9a57dfa6fd373990fb4e41e09c2f2d76d982ed1d75275d39267f988fb4e2d40900cbe9921c68d97c67aa1a1096d276633db248f7b34927ac9ddb7a4",
   "engines": {
     "node": ">=24.0.0"
-  },
-  "pnpm": {
-    "overrides": {
-      "ajv": ">=8.20.0 <9",
-      "hono": ">=4.13.26 <5",
-      "@hono/node-server": ">=2.1.6 <3",
-      "express-rate-limit": ">=8.2.2 <9",
-      "qs": ">=6.16.1 <7",
-      "vite": ">=8.4.5 <9",
-      "picomatch": ">=4.0.5 <5",
-      "micromatch>picomatch": "^2.3.2",
-      "path-to-regexp@>=8.0.0 <8.4.0": ">=8.4.0 <9",
-      "yaml@>=2.0.0 <2.8.3": ">=2.8.3 <3",
-      "fast-uri": ">=3.1.9 <4",
-      "ip-address": ">=10.7.4 <11",
-      "esbuild": ">=0.28.1 <0.29",
-      "body-parser": ">=2.4.0 <3",
-      "cross-spawn@6": ">=6.0.8 <7",
-      "cross-spawn@7": ">=7.1.1 <8"
-    }
   },
   "lint-staged": {
     "*.{ts,tsx,js,jsx}": [

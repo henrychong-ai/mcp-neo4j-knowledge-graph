@@ -58,10 +58,10 @@ For local use or development:
 
 ```bash
 # Install the package
-pnpm install -g @henrychong-ai/mcp-neo4j-knowledge-graph
+pnpm add -g @henrychong-ai/mcp-neo4j-knowledge-graph
 
 # Or use locally in your project
-pnpm install @henrychong-ai/mcp-neo4j-knowledge-graph
+pnpm add @henrychong-ai/mcp-neo4j-knowledge-graph
 ```
 
 > **Note**: This package is maintained in a private GitHub repository but published publicly to npm. The compiled code, documentation, and full functionality are available through npm installation.

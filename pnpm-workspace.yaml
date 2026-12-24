@@ -1,0 +1,29 @@
+# pnpm settings. pnpm 11 and later do not read the `pnpm` field in package.json,
+# and read only registry and authentication settings from .npmrc.
+nodeLinker: hoisted
+engineStrict: true
+loglevel: error
+
+# Dependency install scripts, by package. An unlisted one fails the install.
+allowBuilds:
+  # The script only optimises the launcher; the platform binary is an optional dependency.
+  esbuild: false
+
+# Security floors, each capped below the next major. See CLAUDE.md, Dependency Maintenance.
+overrides:
+  ajv: '>=8.20.0 <9'
+  hono: '>=4.13.26 <5'
+  '@hono/node-server': '>=2.1.6 <3'
+  express-rate-limit: '>=8.2.2 <9'
+  qs: '>=6.16.1 <7'
+  vite: '>=8.4.5 <9'
+  picomatch: '>=4.0.5 <5'
+  'micromatch>picomatch': '^2.3.2'
+  'path-to-regexp@>=8.0.0 <8.4.0': '>=8.4.0 <9'
+  'yaml@>=2.0.0 <2.8.3': '>=2.8.3 <3'
+  fast-uri: '>=3.1.9 <4'
+  ip-address: '>=10.7.4 <11'
+  esbuild: '>=0.28.1 <0.29'
+  body-parser: '>=2.4.0 <3'
+  'cross-spawn@6': '>=6.0.8 <7'
+  'cross-spawn@7': '>=7.1.1 <8'
