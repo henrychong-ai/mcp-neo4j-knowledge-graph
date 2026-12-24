@@ -2,7 +2,7 @@
  * Storage rules checked against a real Neo4j. Mocked tests can only check the
  * Cypher text; both production data faults (v2.9.0) were in what it did.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   connectLiveDatabase,
@@ -119,17 +119,123 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     expect(await liveLinks(a, b)).toBe(1);
   });
 
+  it('every kind of write can run at once', async () => {
+    const [a, b] = await linkedPair();
+    await store.addObservations([a, b].map(entityName => ({ entityName, contents: ['drop'] })));
+    const likes = { from: a, to: b, relationType: 'likes' };
+    await store.createRelations([likes]);
+    await Promise.all([
+      store.addObservations([{ entityName: a, contents: ['p1'] }]),
+      store.addObservationsBatch([{ entityName: b, observations: ['p2'] }]),
+      store.updateEntitiesBatch([{ name: a, entityType: 'changed' }]),
+      store.deleteObservations([{ entityName: a, observations: ['drop'] }]),
+      store.updateRelation({ from: a, to: b, relationType: 'knows', strength: 0.7 }),
+      store.deleteRelations([likes]),
+      store.createRelationsBatch([{ from: b, to: a, relationType: 'back' }]),
+      store.createEntitiesBatch([{ name: b, entityType: 'recreated' }]),
+    ]);
+
+    expect(await liveVersions(a)).toBe(1);
+    expect(await liveVersions(b)).toBe(1);
+    expect(await store.getEntity(a)).toMatchObject({
+      entityType: 'changed',
+      observations: ['a0', 'p1'],
+    });
+    expect((await store.getEntity(b)).observations).toEqual(['b0', 'drop', 'p2']);
+    expect(await liveLinks(a, b)).toBe(1);
+    expect(await liveLinks(b, a)).toBe(1);
+    expect((await store.getRelation(a, b, 'knows'))?.strength).toBe(0.7);
+  });
+
+  it('serialises the first writes ever, before a lock node exists', async () => {
+    await db.executeQuery('MATCH (l:GraphWriteLock) DELETE l', {});
+    const name = uniqueName('first-write');
+    await db.executeQuery(
+      `CREATE (:Entity {id: $name, name: $name, entityType: 'test', observations: '[]', version: 1,
+        createdAt: 1, validFrom: 1})`,
+      { name }
+    );
+    const clients = Array.from(
+      { length: 5 },
+      () => new Neo4jStorageProvider({ config: liveDatabaseConfig() })
+    );
+    try {
+      await Promise.all(
+        clients.map((client, i) =>
+          client.addObservations([{ entityName: name, contents: [`c${i}`] }])
+        )
+      );
+    } finally {
+      await Promise.all(clients.map(client => client.close()));
+    }
+
+    expect(await liveVersions(name)).toBe(1);
+    expect((await store.getEntity(name)).observations).toHaveLength(5);
+  }, 30_000);
+
+  it('a batch blocked by a stalled client reports its items as failed', async () => {
+    const [a, b] = await linkedPair();
+    vi.stubEnv('NEO4J_TX_TIMEOUT_MS', '1000');
+    const hurried = new Neo4jStorageProvider({
+      config: liveDatabaseConfig(),
+      connectionManager: db,
+    });
+    vi.unstubAllEnvs();
+    const session = await db.getSession();
+    const stalled = session.beginTransaction();
+    try {
+      await stalled.run('MATCH (l:GraphWriteLock) SET l.lockedAt = 0');
+      const result = await hurried.createRelationsBatch([
+        { from: a, to: b, relationType: 'likes' },
+      ]);
+      expect(result.successful).toEqual([]);
+      expect(result.failed).toHaveLength(1);
+    } finally {
+      await stalled.rollback();
+      await session.close();
+    }
+    expect(await store.getRelation(a, b, 'likes')).toBeNull();
+  }, 20_000);
+
+  it('a name repeated in one call ends with one live version', async () => {
+    const name = uniqueName('repeated');
+    await store.createEntities([
+      { name, entityType: 'test', observations: ['one'] },
+      { name, entityType: 'test', observations: ['two'] },
+    ]);
+
+    expect(await liveVersions(name)).toBe(1);
+    expect((await store.getEntity(name)).observations).toEqual(['two']);
+  });
+
+  it('keeps history in order when another client has a fast clock', async () => {
+    const name = uniqueName('clock');
+    await store.createEntities([{ name, entityType: 'test', observations: ['x'] }]);
+    await db.executeQuery('MATCH (e:Entity {name: $name}) SET e.validFrom = timestamp() + 5000', {
+      name,
+    });
+    await store.addObservations([{ entityName: name, contents: ['y'] }]);
+    await store.addObservations([{ entityName: name, contents: ['z'] }]);
+
+    const history = await store.getEntityHistory(name);
+    expect(history.map(v => v.observations.length)).toEqual([1, 2, 3]);
+    expect(history.every(v => v.validTo == null || v.validTo > v.validFrom)).toBe(true);
+  });
+
   it('a write closes every live version of a name, not just one', async () => {
     const name = uniqueName('multi-live');
     await store.createEntities([{ name, entityType: 'test', observations: ['x'] }]);
     await db.executeQuery(
-      `MATCH (e:Entity {name: $name}) CREATE (c:Entity) SET c = properties(e), c.id = 'copy-' + e.id`,
+      `MATCH (e:Entity {name: $name}) CREATE (c:Entity)
+       SET c = properties(e), c.id = 'copy-' + e.id, c.observations = '["x","only here"]',
+         c.validFrom = e.validFrom - 1`,
       { name }
     );
     expect(await liveVersions(name)).toBe(2);
 
     await store.addObservations([{ entityName: name, contents: ['y'] }]);
     expect(await liveVersions(name)).toBe(1);
+    expect((await store.getEntity(name)).observations).toEqual(['x', 'only here', 'y']);
   });
 
   it('parallel writers to one entity lose nothing', async () => {
@@ -217,7 +323,10 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
 
     expect(await liveLinks(a, b)).toBe(1);
     expect((await store.getRelation(a, b, 'knows'))?.strength).toBe(0.4);
-    expect(await store.getRelationHistory(a, b, 'knows')).toHaveLength(2);
+    const cleared = { from: a, to: b, relationType: 'knows', strength: null };
+    await store.updateRelation(cleared as unknown as Relation);
+    expect((await store.getRelation(a, b, 'knows'))?.strength).toBeFalsy();
+    expect(await store.getRelationHistory(a, b, 'knows')).toHaveLength(3);
   });
 
   it('shows the graph as it was at an earlier time', async () => {

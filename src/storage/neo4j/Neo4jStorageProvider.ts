@@ -1088,18 +1088,40 @@ export class Neo4jStorageProvider implements StorageProvider {
    * (it ignores NULL) nor a lock on the version just read prevents that, and a
    * versioned entity also rewrites its neighbours' relationships. One lock for
    * the whole graph, taken before anything else, covers all of it and cannot
-   * deadlock against itself. Writes are short, so keep slow work such as
-   * generating an embedding out of the transaction.
+   * deadlock against itself. Every other writer waits meanwhile: send one query
+   * for a list rather than one per item, and keep slow work such as generating
+   * an embedding out of the transaction.
+   *
+   * The lock is every `GraphWriteLock` node, taken in a fixed order. Normally
+   * there is one. Clients that start on an empty database together may create a
+   * few, which is safe: nodes are only ever added, so of any two transactions
+   * the later one sees, and waits for, a node the earlier one holds. A uniqueness
+   * constraint would not help; creating it concurrently can deadlock.
    */
   private async beginWrite(session: Session): Promise<Transaction> {
-    const txc = session.beginTransaction(this.txConfig);
-    try {
-      await txc.run("MERGE (lock:GraphWriteLock {id: 'graph'}) SET lock.lockedAt = timestamp()");
-      return txc;
-    } catch (error) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const txc = session.beginTransaction(this.txConfig);
+      try {
+        const result = await txc.run(
+          `
+          MATCH (lock:GraphWriteLock)
+          WITH lock ORDER BY elementId(lock)
+          SET lock.lockedAt = timestamp()
+          RETURN count(lock) AS locks
+          `
+        );
+        if (this.convertNeo4jInt(result?.records[0]?.get('locks')) !== 0) {
+          return txc;
+        }
+      } catch (error) {
+        await txc.rollback();
+        throw error;
+      }
+      // First write to this database: commit a lock node, then take it.
       await txc.rollback();
-      throw error;
+      await this.connectionManager.executeQuery('CREATE (:GraphWriteLock)', {});
     }
+    throw new Error('Could not take the graph write lock');
   }
 
   /**
@@ -1218,6 +1240,21 @@ export class Neo4jStorageProvider implements StorageProvider {
         continue;
       }
       const current = this.toCurrentEntityVersion(name, newest);
+      if (sorted.length > 1) {
+        // Writers that collided before v2.12.0 each kept a live version with
+        // observations the others lack. Closing them all would hide those.
+        current.observations = [
+          ...new Set(
+            sorted.toReversed().flatMap(row => this.toCurrentEntityVersion(name, row).observations)
+          ),
+        ];
+      }
+      // Later than every live version, even when another client's clock is ahead:
+      // `(name, validTo)` is unique, and history must stay in order.
+      const boundary = Math.max(
+        now,
+        Number(this.convertNeo4jInt(newest.validFrom) ?? 0) + sorted.length
+      );
 
       // Apply each caller mutation in order, feeding the previous result back so
       // repeated inputs for one name compose into a single new version.
@@ -1271,7 +1308,7 @@ export class Neo4jStorageProvider implements StorageProvider {
         observations: JSON.stringify(next.observations ?? current.observations),
         changedBy: next.changedBy ?? null,
         embedding: next.embedding ?? null,
-        now,
+        now: boundary,
         current,
         next,
       });
@@ -1586,6 +1623,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
             const embedding = embeddings.get(entity) ?? null;
 
+            // `add` below makes a name repeated in this call an upsert of the
+            // version just created, as it would be in a second call.
             if (existingNames.has(entity.name)) {
               // Upsert: supersede the live version through the shared helper so
               // the old version is closed and its relationships carried over.
@@ -1618,6 +1657,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               });
               continue;
             }
+            existingNames.add(entity.name);
 
             // Create entity with parameters
             const params = {
@@ -1718,82 +1758,57 @@ export class Neo4jStorageProvider implements StorageProvider {
         const txc = await this.beginWrite(session);
 
         try {
-          for (const relation of relations) {
-            // Generate temporal and identity metadata
-            const now = Date.now();
-            const relationId = uuidv4();
-
-            // Check if entities exist
-            const checkQuery = `
-              MATCH (from:Entity {name: $fromName}) WHERE from.validTo IS NULL
-              MATCH (to:Entity {name: $toName}) WHERE to.validTo IS NULL
-              RETURN from, to
-            `;
-
-            const checkResult = await txc.run(checkQuery, {
+          // One query for the whole call: the write lock is held until commit.
+          const now = Date.now();
+          const rows = relations.map((relation, index) => {
+            const extended = relation as ExtendedRelation;
+            return {
+              index,
               fromName: relation.from,
               toName: relation.to,
-            });
+              props: {
+                id: uuidv4(),
+                relationType: relation.relationType,
+                strength: relation.strength === 0 ? 0 : relation.strength || null,
+                confidence: relation.confidence === 0 ? 0 : relation.confidence || null,
+                metadata: relation.metadata ? JSON.stringify(relation.metadata) : null,
+                version: 1,
+                createdAt: extended.createdAt || now,
+                updatedAt: extended.updatedAt || now,
+                validFrom: extended.validFrom || now,
+                changedBy: extended.changedBy || null,
+              },
+            };
+          });
+          const result = await txc.run(
+            `
+            UNWIND $rows AS row
+            MATCH (from:Entity {name: row.fromName}) WHERE from.validTo IS NULL
+            MATCH (to:Entity {name: row.toName}) WHERE to.validTo IS NULL
+            CREATE (from)-[r:RELATES_TO]->(to)
+            SET r = row.props
+            RETURN row.index AS index, r, from, to
+            ORDER BY index
+            `,
+            { rows }
+          );
 
-            // If either entity doesn't exist, skip this relation
-            if (checkResult.records.length === 0) {
+          const created = new Set<number>();
+          for (const record of result.records) {
+            created.add(Number(record.get('index')));
+            createdRelations.push(
+              this.relationshipToRelation(
+                record.get('r').properties,
+                record.get('from').properties.name,
+                record.get('to').properties.name
+              )
+            );
+          }
+          for (const [index, relation] of relations.entries()) {
+            if (!created.has(index)) {
               logger.warn(
                 `Skipping relation creation: One or both entities not found (${relation.from} -> ${relation.to})`
               );
-              continue;
-            }
-
-            // Create relation with parameters
-            const extendedRelation = relation as ExtendedRelation;
-            const params = {
-              id: relationId,
-              fromName: relation.from,
-              toName: relation.to,
-              relationType: relation.relationType,
-              strength: relation.strength ?? null,
-              confidence: relation.confidence ?? null,
-              metadata: relation.metadata ? JSON.stringify(relation.metadata) : null,
-              version: 1,
-              createdAt: extendedRelation.createdAt || now,
-              updatedAt: extendedRelation.updatedAt || now,
-              validFrom: extendedRelation.validFrom || now,
-              validTo: null,
-              changedBy: extendedRelation.changedBy || null,
-            };
-
-            // Create relation query
-            const createQuery = `
-              MATCH (from:Entity {name: $fromName}) WHERE from.validTo IS NULL
-              MATCH (to:Entity {name: $toName}) WHERE to.validTo IS NULL
-              CREATE (from)-[r:RELATES_TO {
-                id: $id,
-                relationType: $relationType,
-                strength: $strength,
-                confidence: $confidence,
-                metadata: $metadata,
-                version: $version,
-                createdAt: $createdAt,
-                updatedAt: $updatedAt,
-                validFrom: $validFrom,
-                validTo: $validTo,
-                changedBy: $changedBy
-              }]->(to)
-              RETURN r, from, to
-            `;
-
-            // Execute query
-            const result = await txc.run(createQuery, params);
-
-            // Get created relation from result
-            const record = result.records[0];
-            if (record !== undefined) {
-              const rel = record.get('r').properties;
-              const fromNode = record.get('from').properties;
-              const toNode = record.get('to').properties;
-
-              const createdRelation = this.relationshipToRelation(rel, fromNode.name, toNode.name);
-
-              createdRelations.push(createdRelation);
             }
           }
 
@@ -2076,20 +2091,21 @@ export class Neo4jStorageProvider implements StorageProvider {
         const txc = await this.beginWrite(session);
 
         try {
-          for (const relation of relations) {
-            // Delete relation query
-            const deleteQuery = `
-              MATCH (from:Entity {name: $fromName})-[r:RELATES_TO]->(to:Entity {name: $toName})
-              WHERE r.relationType = $relationType
-              DELETE r
-            `;
-
-            await txc.run(deleteQuery, {
-              fromName: relation.from,
-              toName: relation.to,
-              relationType: relation.relationType,
-            });
-          }
+          await txc.run(
+            `
+            UNWIND $relations AS rel
+            MATCH (from:Entity {name: rel.from})-[r:RELATES_TO]->(to:Entity {name: rel.to})
+            WHERE r.relationType = rel.relationType
+            DELETE r
+            `,
+            {
+              relations: relations.map(({ from, to, relationType }) => ({
+                from,
+                to,
+                relationType,
+              })),
+            }
+          );
 
           // Commit transaction
           await txc.commit();
@@ -2365,8 +2381,12 @@ export class Neo4jStorageProvider implements StorageProvider {
             fromName: relation.from,
             toName: relation.to,
             relationType: relation.relationType,
-            strength: relation.strength ?? currentRel.strength ?? null,
-            confidence: relation.confidence ?? currentRel.confidence ?? null,
+            strength:
+              relation.strength === undefined ? (currentRel.strength ?? null) : relation.strength,
+            confidence:
+              relation.confidence === undefined
+                ? (currentRel.confidence ?? null)
+                : relation.confidence,
             metadata: relation.metadata
               ? JSON.stringify(relation.metadata)
               : (currentRel.metadata ?? null),
@@ -3521,9 +3541,10 @@ export class Neo4jStorageProvider implements StorageProvider {
         // Use UNWIND for bulk insert
         const session = await this.connectionManager.getSession();
         try {
-          const txc = await this.beginWrite(session);
+          let txc: Transaction | undefined;
 
           try {
+            txc = await this.beginWrite(session);
             // Names that already have a live version must be VERSIONED, not
             // CREATEd again — the composite (name, validTo) constraint does not
             // reject a second row whose validTo is NULL, so an unconditional
@@ -3543,8 +3564,12 @@ export class Neo4jStorageProvider implements StorageProvider {
                 .filter((name): name is string => typeof name === 'string')
             );
 
-            const fresh = entitiesWithEmbeddings.filter(entity => !existingNames.has(entity.name));
-            const upserts = entitiesWithEmbeddings.filter(entity => existingNames.has(entity.name));
+            const fresh: typeof entitiesWithEmbeddings = [];
+            const upserts: typeof entitiesWithEmbeddings = [];
+            for (const entity of entitiesWithEmbeddings) {
+              (existingNames.has(entity.name) ? upserts : fresh).push(entity);
+              existingNames.add(entity.name);
+            }
 
             if (fresh.length > 0) {
               const query = `
@@ -3611,7 +3636,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               });
             }
           } catch (error) {
-            await txc.rollback();
+            await txc?.rollback();
             // Add all items in chunk to failed
             for (const entity of chunk) {
               failed.push({
@@ -3662,9 +3687,10 @@ export class Neo4jStorageProvider implements StorageProvider {
       for (const chunk of chunks) {
         const session = await this.connectionManager.getSession();
         try {
-          const txc = await this.beginWrite(session);
+          let txc: Transaction | undefined;
 
           try {
+            txc = await this.beginWrite(session);
             const now = Date.now();
             const relationsWithMetadata = chunk.map(rel => ({
               id: uuidv4(),
@@ -3718,7 +3744,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               });
             }
           } catch (error) {
-            await txc.rollback();
+            await txc?.rollback();
             for (const rel of chunk) {
               failed.push({
                 item: rel,
@@ -3902,9 +3928,10 @@ export class Neo4jStorageProvider implements StorageProvider {
       for (const chunk of chunks) {
         const session = await this.connectionManager.getSession();
         try {
-          const txc = await this.beginWrite(session);
+          let txc: Transaction | undefined;
 
           try {
+            txc = await this.beginWrite(session);
             const inputs: EntityVersionInput[] = chunk.map(update => ({
               name: update.name,
               apply: current => {
@@ -3959,7 +3986,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               }
             }
           } catch (error) {
-            await txc.rollback();
+            await txc?.rollback();
             for (const update of chunk) {
               failed.push({
                 item: update,

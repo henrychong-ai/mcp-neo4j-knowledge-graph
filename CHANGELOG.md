@@ -7,26 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.12.0] - 2026-12-24
 
-Data-safety release. Running the storage layer against a real Neo4j for the first time found faults that the mocked tests could not. No tool or option changes.
+Data-safety release. Running the storage layer against a real Neo4j found faults that the mocked tests could not. No tool or option changes.
 
 ### Fixed
 
-- **Concurrent writers could lose observations.** Two clients that changed the same entity at the same moment each read the same live version and each created a successor. The entity was left with several live versions, and reads showed only the newest one's observations. Writers now take turns: every write transaction first takes one lock on a `GraphWriteLock` node. Creating the same new name twice at once, and changing both ends of a relationship at once, are covered too.
-- **An entity with several live versions could not be changed.** Every version was closed at the same millisecond, which the `(name, validTo)` constraint rejects. Each now closes one millisecond apart, as `kg:repair` already did.
+- **Concurrent writers could lose observations.** Two clients that changed the same entity at the same moment each read the same live version and each created a successor. The entity was left with several live versions, and reads showed only the newest one's observations. Writers now take turns: every write transaction first locks a `GraphWriteLock` node. This also covers creating the same new name twice at once, and changing both ends of a relationship at once.
+- **An entity with several live versions could not be changed.** Every version was closed at the same millisecond, which the `(name, validTo)` constraint rejects. They now close one millisecond apart, and the new version combines their observations.
+- **A name repeated in one `create_entities` call** was left with several live versions. The later entry now updates the earlier one, as it would in a second call.
 - **`create_relations` linked every past version of both entities,** not only the live ones, so a relationship between two long-lived entities was stored many times over. `update_relation` had the same fault. `create_relations_batch` was not affected.
 - **`update_relation` failed on a relationship without a confidence or metadata value.**
 - `create_relations` stored a strength or confidence of `0` as empty.
 - `findSimilarEntities` always returned an empty list.
+- A client whose clock is behind another's no longer writes history out of order.
 
 ### Changed
 
-- Startup adds one constraint, `graph_write_lock`, and the first write adds one `GraphWriteLock` node. Reads ignore both.
-- `create_entities` generates embeddings before it opens its transaction, so a slow embedding endpoint does not hold the lock.
+- The first write adds one `GraphWriteLock` node. Reads ignore it, and the schema does not change.
+- A client that stalls during a write makes the other writers wait, at most until its transaction times out (`NEO4J_TX_TIMEOUT_MS`, 60 seconds by default). Batch tools report the affected items as failed.
+- `create_entities` generates embeddings before it opens its transaction. `create_relations` and `delete_relations` send one query per call.
 - Update every client of a shared database. A client on an older version does not take the lock, so it can still collide.
 
 ### Added
 
-- Live-database tests for versioning, relationships, history, search, vectors and repair. `pnpm test:integration` runs them, only against a database on the same machine. CI runs them on Neo4j 5.26 Community.
+- Live-database tests for versioning, concurrency, relationships, history, search, vectors and repair. `pnpm test:integration` runs them against the throwaway database named in `TEST_NEO4J_URI`, which must be on the same machine. CI runs them on Neo4j 5.26 Community.
 
 ## [2.11.5] - 2026-12-24
 

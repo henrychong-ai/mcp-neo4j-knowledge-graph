@@ -76,8 +76,7 @@ describe('Neo4jSchemaManager', () => {
 
     // v1.1.3: Added constraint conflict detection (+1 call for listConstraints)
     // v1.1.5: Added version detection (+1 call for getServerVersion)
-    // v2.12.0: Added the write-lock constraint (+1 call)
-    // Calls: listConstraints (conflict check), CREATE CONSTRAINT x2, listConstraints (verify), getServerVersion, CREATE VECTOR INDEX
-    expect(connectionManager.executeQuery).toHaveBeenCalledTimes(6);
+    // Calls: listConstraints (conflict check), CREATE CONSTRAINT, listConstraints (verify), getServerVersion, CREATE VECTOR INDEX
+    expect(connectionManager.executeQuery).toHaveBeenCalledTimes(5);
   });
 });

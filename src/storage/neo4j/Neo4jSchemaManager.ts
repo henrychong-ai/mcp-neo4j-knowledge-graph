@@ -150,16 +150,6 @@ export class Neo4jSchemaManager {
     await this.connectionManager.executeQuery(query, {});
     this.log('Entity name constraint created');
 
-    // Writers take turns on one lock node; unique, so there is only ever one.
-    await this.connectionManager.executeQuery(
-      `
-      CREATE CONSTRAINT graph_write_lock IF NOT EXISTS
-      FOR (l:GraphWriteLock)
-      REQUIRE l.id IS UNIQUE
-    `,
-      {}
-    );
-
     // Verify the constraint was created
     const constraints = await this.listConstraints();
     const found = constraints.some(c => c['name'] === constraintName);
