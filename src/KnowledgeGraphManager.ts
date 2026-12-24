@@ -246,6 +246,7 @@ export class KnowledgeGraphManager {
    * @param embedding - The embedding to store
    * @private
    */
+  // oxlint-disable-next-line no-unused-private-class-members -- no production caller; KnowledgeGraphManagerVectorStore.test.ts calls it directly
   private async updateEntityEmbedding(
     entityName: string,
     embedding: EntityEmbedding
@@ -292,17 +293,6 @@ export class KnowledgeGraphManager {
       throw new Error('Storage provider is required to load graph');
     }
     return this.storageProvider.loadGraph();
-  }
-
-  /**
-   * Save the knowledge graph to storage
-   * @private
-   */
-  private async saveGraph(graph: KnowledgeGraph): Promise<void> {
-    if (!this.storageProvider) {
-      throw new Error('Storage provider is required to save graph');
-    }
-    return this.storageProvider.saveGraph(graph);
   }
 
   async createEntities(entities: Entity[]): Promise<Entity[]> {

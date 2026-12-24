@@ -65,7 +65,7 @@ This repository is public. Maintainer-only operational notes, when present, are 
 | `no-new` | 7 | off | A constructor run for its effect (it warns, throws, or calls `ensureSchema`) is the thing under test. |
 | `vitest/no-standalone-expect` | 18 | on, with `additionalTestBlockFunctions` | Two OpenAI test files alias `it` / `it.skip` as `conditionalTest` and `skipIfNoKeyOrMockEnabled`; the rule has to be told those are test blocks. |
 
-Inline disables, each with its reason: `vitest/no-disabled-tests` on five placeholder `it.skip` tests in the two `Neo4jEntityHistory*` files, and `vitest/require-to-throw-message` on one refused-connection assertion in `PrometheusMetrics.comprehensive.test.ts`. Everything else the first run reported (100 diagnostics) was fixed in the tests. Do not weaken an assertion to satisfy a lint rule.
+Inline disables, each with its reason: `vitest/no-disabled-tests` on five placeholder `it.skip` tests in the two `Neo4jEntityHistory*` files, and `vitest/require-to-throw-message` on one refused-connection assertion in `PrometheusMetrics.comprehensive.test.ts`. In source, `no-unused-private-class-members` (which covers TypeScript `private` members since Oxlint 1.98) on `KnowledgeGraphManager.updateEntityEmbedding`, which only a test calls. Everything else the first run reported (100 diagnostics) was fixed in the tests. Do not weaken an assertion to satisfy a lint rule.
 
 ### TypeScript and tsconfig
 

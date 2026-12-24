@@ -59,25 +59,25 @@
     "kg:oversized:json": "tsx src/cli/report-oversized.ts -- --json"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@prometheus-io/client": "^0.16.1",
-    "axios": "^1.22.0",
+    "axios": "^1.23.0",
     "dotenv": "^18.0.10",
-    "lru-cache": "^11.6.0",
+    "lru-cache": "^11.6.6",
     "neo4j-driver": "^6.3.2",
     "node-cron": "^4.6.0",
     "uuid": "^14.0.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
+    "@biomejs/biome": "^2.6.12",
     "@types/node": "^24.19.5",
     "@vitest/coverage-v8": "^5.1.2",
     "husky": "^9.1.7",
-    "lint-staged": "^17.7.0",
-    "oxlint": "^1.97.0",
+    "lint-staged": "^17.7.1",
+    "oxlint": "^1.99.0",
     "shx": "^0.4.0",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "~6.0.3",
     "vite": "^7.3.8",
     "vitest": "^5.1.2"
@@ -90,7 +90,7 @@
     "overrides": {
       "rollup": ">=4.62.4 <5",
       "ajv": ">=8.20.0 <9",
-      "hono": ">=4.13.16 <5",
+      "hono": ">=4.13.26 <5",
       "@hono/node-server": ">=2.1.6 <3",
       "express-rate-limit": ">=8.2.2 <9",
       "qs": ">=6.16.0 <7",
