@@ -3,7 +3,8 @@ import neo4j from 'neo4j-driver';
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 
 import { Neo4jJobStore } from '../Neo4jJobStore.js';
-import { Neo4jConnectionManager } from '../../storage/neo4j/Neo4jConnectionManager.js';
+import type { Neo4jConnectionManager } from '../../storage/neo4j/Neo4jConnectionManager.js';
+import { connectLiveDatabase, liveDatabaseEnabled } from '../../__test-utils__/liveDatabase.js';
 
 /**
  * Integration suite for `Neo4jJobStore` — proves atomic-claim correctness
@@ -15,21 +16,14 @@ import { Neo4jConnectionManager } from '../../storage/neo4j/Neo4jConnectionManag
  *   NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD (NEO4J_DATABASE optional)
  */
 
-const integration = process.env.TEST_INTEGRATION === 'true';
-
-const D = integration ? describe : describe.skip;
+const D = liveDatabaseEnabled ? describe : describe.skip;
 
 D('Neo4jJobStore (integration)', () => {
   let connectionManager: Neo4jConnectionManager;
   let store: Neo4jJobStore;
 
   beforeAll(async () => {
-    connectionManager = new Neo4jConnectionManager({
-      uri: process.env.NEO4J_URI ?? 'bolt://localhost:7687',
-      username: process.env.NEO4J_USERNAME ?? 'neo4j',
-      password: process.env.NEO4J_PASSWORD ?? 'memento_password',
-      database: process.env.NEO4J_DATABASE ?? 'neo4j',
-    });
+    connectionManager = connectLiveDatabase();
     store = new Neo4jJobStore(connectionManager);
     await store.ensureSchema();
   });

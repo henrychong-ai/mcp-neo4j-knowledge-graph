@@ -2,13 +2,12 @@
  * @vitest-environment node
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { Neo4jConnectionManager } from '../../neo4j/Neo4jConnectionManager.js';
-import { Neo4jConfig } from '../../neo4j/Neo4jConfig.js';
+import { connectLiveDatabase, liveDatabaseEnabled } from '../../../__test-utils__/liveDatabase.js';
+import type { Neo4jConnectionManager } from '../../neo4j/Neo4jConnectionManager.js';
 
 // This test requires a running Neo4j database
 // Skip if not in integration test environment
-const isIntegrationTest = process.env.TEST_INTEGRATION === 'true';
-const describeOrSkip = isIntegrationTest ? describe : describe.skip;
+const describeOrSkip = liveDatabaseEnabled ? describe : describe.skip;
 
 // Helper function to create a test vector with the specified dimensions
 function createTestVector(dimensions: number, seed: number = 0.1): number[] {
@@ -26,23 +25,8 @@ describeOrSkip('Neo4j Vector Index Test', () => {
   // The entity_embeddings index has 1536 dimensions as shown in the error message
   const VECTOR_DIMENSIONS = 1536;
 
-  // We'll look for an existing index or use a test-specific one
-  const fallbackIndexName = `test_vector_index_${Date.now()}`;
-
   beforeAll(async () => {
-    // Create Neo4j config
-    const neo4jConfig: Neo4jConfig = {
-      uri: 'bolt://localhost:7687',
-      username: 'neo4j',
-      password: 'memento_password',
-      database: 'neo4j',
-      vectorIndexName: fallbackIndexName,
-      vectorDimensions: VECTOR_DIMENSIONS, // Update to match existing index dimensions
-      similarityFunction: 'cosine',
-    };
-
-    // Create connection manager
-    connectionManager = new Neo4jConnectionManager(neo4jConfig);
+    connectionManager = connectLiveDatabase();
   });
 
   afterAll(async () => {

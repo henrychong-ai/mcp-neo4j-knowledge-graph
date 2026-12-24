@@ -271,7 +271,7 @@ If database has old single-field constraint on `name` only, temporal versioning 
 
 ### Integration Tests Require Neo4j
 
-Tests in `src/storage/__vitest__/Neo4jIntegration.test.ts` require running Neo4j instance. These are skipped by default unless `TEST_INTEGRATION=true`.
+`pnpm test:integration` runs the suites that need a live Neo4j (`*ntegration*` files); plain `pnpm test` skips them, and CI runs both. They write, delete and repair data, so `src/__test-utils__/liveDatabase.ts` refuses any database that is not on this machine. Use it for every new live-database test. A change to a write path needs one: mocks check the Cypher text, not what it does.
 
 ### Environment Variables
 
@@ -698,6 +698,9 @@ services:
 
 **One helper owns versioning: `Neo4jStorageProvider.versionEntities(txc, inputs)`.** Every path that supersedes an existing entity version routes through it — `addObservations`, `addObservationsBatch`, `deleteObservations`, `updateEntitiesBatch`, and the upsert case of `createEntities`/`createEntitiesBatch`. Never hand-roll the close-old / create-new / recreate-relationships sequence again; four divergent copies of it caused two production data-corruption incidents.
 
+- **Every write transaction starts with `beginWrite(session)` (v2.12.0), never `session.beginTransaction()`.** It takes the graph-wide write lock before anything is read. Without it, concurrent writers each create a live version and observations are lost. Keep network calls, such as embeddings, outside the transaction. `updateEntityEmbedding` is the one exception: a single statement on the live version.
+- **Several live versions of one name close at different milliseconds,** because `(name, validTo)` is unique.
+- **Match entities with `validTo IS NULL` when creating a relationship,** or it is attached to every past version.
 - **Copy relationships with `MERGE (newE)-[r:RELATES_TO {id: rel.id}]->(to) ON CREATE SET r += $props`, never `CREATE`.** A batch holding BOTH ends of a relationship copies it twice (outgoing for one entity, incoming for the other); `CREATE` doubled the count on every joint batch, reaching 39,382 physical edges for 15 logical ones and exhausting `db.memory.transaction.max` (512 MiB).
 - **Close EVERY live version of the name, not just the id you read.** The composite `(name, validTo)` UNIQUE constraint does **not** prevent multiple live versions — Neo4j exempts rows with a NULL in the constrained property set. This is why 48 names ended up multi-live.
 - **Resolve counterparts to their newest live version AFTER creating the new versions,** so a counterpart versioned in the same call resolves to its new version and a dead counterpart is dropped rather than re-attached to a stale one.

@@ -27,16 +27,15 @@ jobs:
 
     services:
       neo4j:
-        image: neo4j:2025.03.0-enterprise
+        # Community, on the 5.26 LTS line: what a typical installation runs.
+        image: neo4j:5.26.35-community@sha256:1d8d184679210c332c1ce719bc6b4d17dbed03ee80c419d0c10296fe6ecf3fd5
         env:
           NEO4J_AUTH: neo4j/memento_password
-          NEO4J_ACCEPT_LICENSE_AGREEMENT: yes
-          NEO4J_PLUGINS: '["apoc", "graph-data-science"]'
         ports:
           - 7474:7474
           - 7687:7687
         options: >-
-          --health-cmd "wget -O - http://localhost:7474 || exit 1"
+          --health-cmd "cypher-shell -u neo4j -p memento_password 'RETURN 1'"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -102,6 +101,21 @@ jobs:
 
       - name: Run tests
         run: pnpm test
+        env:
+          MEMORY_STORAGE_TYPE: neo4j
+          NEO4J_URI: bolt://localhost:7687
+          NEO4J_USERNAME: neo4j
+          NEO4J_PASSWORD: memento_password
+          NEO4J_DATABASE: neo4j
+          NEO4J_VECTOR_INDEX: entity_embeddings
+          NEO4J_VECTOR_DIMENSIONS: 1536
+          NEO4J_SIMILARITY_FUNCTION: cosine
+          OPENAI_API_KEY: sk-mock-api-key-for-tests
+          OPENAI_EMBEDDING_MODEL: text-embedding-3-small
+          MOCK_EMBEDDINGS: true
+
+      - name: Run live-database tests
+        run: pnpm test:integration
         env:
           MEMORY_STORAGE_TYPE: neo4j
           NEO4J_URI: bolt://localhost:7687

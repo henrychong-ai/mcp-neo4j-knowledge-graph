@@ -1,5 +1,5 @@
 import { LRUCache } from 'lru-cache';
-import neo4j, { isInt, type Transaction } from 'neo4j-driver';
+import neo4j, { isInt, type Session, type Transaction } from 'neo4j-driver';
 import { v4 as uuidv4 } from 'uuid';
 
 import { getVersioningConfig, REPAIR_COMMAND_HINT } from '../../config/versioning.js';
@@ -617,7 +617,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       try {
         // Begin transaction
-        const txc = session.beginTransaction(this.txConfig);
+        const txc = await this.beginWrite(session);
 
         try {
           // Delete all existing data
@@ -1079,6 +1079,30 @@ export class Neo4jStorageProvider implements StorageProvider {
   }
 
   /**
+   * Start a write transaction that holds the graph's write lock until it ends.
+   *
+   * Versioning reads the live version, then closes it and creates the next one.
+   * Without a lock, two writers read the same live version and each create a
+   * successor: the entity ends up with several live versions and only the newest
+   * one's observations are visible. Neither the `(name, validTo)` constraint
+   * (it ignores NULL) nor a lock on the version just read prevents that, and a
+   * versioned entity also rewrites its neighbours' relationships. One lock for
+   * the whole graph, taken before anything else, covers all of it and cannot
+   * deadlock against itself. Writes are short, so keep slow work such as
+   * generating an embedding out of the transaction.
+   */
+  private async beginWrite(session: Session): Promise<Transaction> {
+    const txc = session.beginTransaction(this.txConfig);
+    try {
+      await txc.run("MERGE (lock:GraphWriteLock {id: 'graph'}) SET lock.lockedAt = timestamp()");
+      return txc;
+    } catch (error) {
+      await txc.rollback();
+      throw error;
+    }
+  }
+
+  /**
    * Create a new temporal version of one or more existing entities, carrying
    * their live relationships onto the new version.
    *
@@ -1235,7 +1259,8 @@ export class Neo4jStorageProvider implements StorageProvider {
       updates.push({
         name,
         newId: uuidv4(),
-        oldIds: rows.map(row => row.id).filter((id): id is string => typeof id === 'string'),
+        // Newest first: step 3 closes each at a different millisecond.
+        oldIds: sorted.map(row => row.id).filter((id): id is string => typeof id === 'string'),
         version: maxVersion + 1,
         createdAt: current.createdAt,
         entityType: next.entityType ?? current.entityType,
@@ -1332,7 +1357,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
     // Step 3: close every live version of each name AND its live relationships.
     // Rows are flattened to scalars in JS so `DISTINCT` never has to compare a
-    // map value.
+    // map value. `(name, validTo)` is unique, so several live versions of one
+    // name cannot all close at `now`: the i-th newest closes i ms earlier.
     await txc.run(
       `
       UNWIND $rows AS row
@@ -1348,7 +1374,9 @@ export class Neo4jStorageProvider implements StorageProvider {
       SET r2.validTo = closedAt
       `,
       {
-        rows: updates.flatMap(update => update.oldIds.map(oldId => ({ oldId, now: update.now }))),
+        rows: updates.flatMap(update =>
+          update.oldIds.map((oldId, i) => ({ oldId, now: update.now - i }))
+        ),
       }
     );
 
@@ -1479,6 +1507,31 @@ export class Neo4jStorageProvider implements StorageProvider {
     return outcome;
   }
 
+  /** Embed a new entity's observations; null when that is not possible. */
+  private async embedNewEntity(entity: {
+    name: string;
+    observations?: unknown;
+  }): Promise<number[] | null> {
+    if (!this.embeddingService) {
+      logger.warn(
+        `Neo4jStorageProvider: Skipping embedding for entity "${entity.name}" - No embedding service available`
+      );
+      return null;
+    }
+    try {
+      const text = Array.isArray(entity.observations) ? entity.observations.join('\n') : '';
+      const embedding = await this.embeddingService.generateEmbedding(text);
+      // Wrong-dimension vectors must never be persisted: the entity is still
+      // created, with no embedding, and the backfill picks it up.
+      this.assertEmbeddingDimension(embedding);
+      logger.info(`Generated embedding for entity: ${entity.name}`);
+      return embedding;
+    } catch (error) {
+      logger.error(`Failed to generate embedding for entity: ${entity.name}`, error);
+      return null;
+    }
+  }
+
   /**
    * Create new entities in the knowledge graph
    * @param entities Array of entities to create
@@ -1490,13 +1543,20 @@ export class Neo4jStorageProvider implements StorageProvider {
         return [];
       }
 
+      // Before the transaction, which holds the write lock: a slow embedding
+      // endpoint must not make every other writer wait.
+      const embeddings = new Map<object, number[] | null>();
+      for (const entity of entities) {
+        embeddings.set(entity, await this.embedNewEntity(entity));
+      }
+
       const session = await this.connectionManager.getSession();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const createdEntities: any[] = [];
 
       try {
         // Begin transaction
-        const txc = session.beginTransaction(this.txConfig);
+        const txc = await this.beginWrite(session);
 
         try {
           // A name that already has a live version must be VERSIONED, not
@@ -1524,40 +1584,7 @@ export class Neo4jStorageProvider implements StorageProvider {
             const now = Date.now();
             const entityId = uuidv4();
 
-            // Add debug log for embedding generation attempts
-            logger.debug(
-              `Neo4jStorageProvider: Processing embeddings for entity "${entity.name}"`,
-              {
-                entityType: entity.entityType,
-                hasEmbeddingService: !!this.embeddingService,
-              }
-            );
-
-            // Generate embedding if embedding service is available
-            let embedding = null;
-            if (this.embeddingService) {
-              try {
-                // Prepare text for embedding
-                const text = Array.isArray(entity.observations)
-                  ? entity.observations.join('\n')
-                  : '';
-
-                // Generate embedding using the instance's embedding service
-                embedding = await this.embeddingService.generateEmbedding(text);
-                // Wrong-dimension vectors must never be persisted — throw into the
-                // catch below so the entity is still created, with embedding=NULL.
-                this.assertEmbeddingDimension(embedding);
-                logger.info(`Generated embedding for entity: ${entity.name}`);
-              } catch (error) {
-                logger.error(`Failed to generate embedding for entity: ${entity.name}`, error);
-                // Continue without embedding if generation fails
-                embedding = null;
-              }
-            } else {
-              logger.warn(
-                `Neo4jStorageProvider: Skipping embedding for entity "${entity.name}" - No embedding service available`
-              );
-            }
+            const embedding = embeddings.get(entity) ?? null;
 
             if (existingNames.has(entity.name)) {
               // Upsert: supersede the live version through the shared helper so
@@ -1605,7 +1632,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               validFrom: entity.validFrom || now,
               validTo: null,
               changedBy: entity.changedBy || null,
-              embedding: embedding, // Add embedding directly to entity
+              embedding,
             };
 
             // Create entity query
@@ -1688,7 +1715,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       try {
         // Begin transaction
-        const txc = session.beginTransaction(this.txConfig);
+        const txc = await this.beginWrite(session);
 
         try {
           for (const relation of relations) {
@@ -1698,8 +1725,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
             // Check if entities exist
             const checkQuery = `
-              MATCH (from:Entity {name: $fromName})
-              MATCH (to:Entity {name: $toName})
+              MATCH (from:Entity {name: $fromName}) WHERE from.validTo IS NULL
+              MATCH (to:Entity {name: $toName}) WHERE to.validTo IS NULL
               RETURN from, to
             `;
 
@@ -1723,8 +1750,8 @@ export class Neo4jStorageProvider implements StorageProvider {
               fromName: relation.from,
               toName: relation.to,
               relationType: relation.relationType,
-              strength: relation.strength || null,
-              confidence: relation.confidence || null,
+              strength: relation.strength ?? null,
+              confidence: relation.confidence ?? null,
               metadata: relation.metadata ? JSON.stringify(relation.metadata) : null,
               version: 1,
               createdAt: extendedRelation.createdAt || now,
@@ -1736,8 +1763,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
             // Create relation query
             const createQuery = `
-              MATCH (from:Entity {name: $fromName})
-              MATCH (to:Entity {name: $toName})
+              MATCH (from:Entity {name: $fromName}) WHERE from.validTo IS NULL
+              MATCH (to:Entity {name: $toName}) WHERE to.validTo IS NULL
               CREATE (from)-[r:RELATES_TO {
                 id: $id,
                 relationType: $relationType,
@@ -1810,7 +1837,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       try {
         // Begin transaction
-        const txc = session.beginTransaction(this.txConfig);
+        const txc = await this.beginWrite(session);
 
         try {
           // One shared versioning pass for the whole call. `apply` records what
@@ -1915,7 +1942,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       try {
         // Begin transaction
-        const txc = session.beginTransaction(this.txConfig);
+        const txc = await this.beginWrite(session);
 
         try {
           // Delete entities and their relations
@@ -1964,7 +1991,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       try {
         // Begin transaction
-        const txc = session.beginTransaction(this.txConfig);
+        const txc = await this.beginWrite(session);
 
         try {
           const inputs: EntityVersionInput[] = [];
@@ -2046,7 +2073,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       try {
         // Begin transaction
-        const txc = session.beginTransaction(this.txConfig);
+        const txc = await this.beginWrite(session);
 
         try {
           for (const relation of relations) {
@@ -2268,14 +2295,14 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       try {
         // Begin transaction
-        const txc = session.beginTransaction(this.txConfig);
+        const txc = await this.beginWrite(session);
 
         try {
           // Step 1: Get the current relation
           const getQuery = `
             MATCH (from:Entity {name: $fromName})-[r:RELATES_TO]->(to:Entity {name: $toName})
             WHERE r.relationType = $relationType
-            AND r.validTo IS NULL
+            AND r.validTo IS NULL AND from.validTo IS NULL AND to.validTo IS NULL
             RETURN r
           `;
 
@@ -2315,8 +2342,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
           // Step 4: Create the new version of the relation
           const createQuery = `
-            MATCH (from:Entity {name: $fromName})
-            MATCH (to:Entity {name: $toName})
+            MATCH (from:Entity {name: $fromName}) WHERE from.validTo IS NULL
+            MATCH (to:Entity {name: $toName}) WHERE to.validTo IS NULL
             CREATE (from)-[r:RELATES_TO {
               id: $id,
               relationType: $relationType,
@@ -2338,12 +2365,13 @@ export class Neo4jStorageProvider implements StorageProvider {
             fromName: relation.from,
             toName: relation.to,
             relationType: relation.relationType,
-            strength: relation.strength === undefined ? currentRel.strength : relation.strength,
-            confidence:
-              relation.confidence === undefined ? currentRel.confidence : relation.confidence,
-            metadata: relation.metadata ? JSON.stringify(relation.metadata) : currentRel.metadata,
+            strength: relation.strength ?? currentRel.strength ?? null,
+            confidence: relation.confidence ?? currentRel.confidence ?? null,
+            metadata: relation.metadata
+              ? JSON.stringify(relation.metadata)
+              : (currentRel.metadata ?? null),
             version: newVersion,
-            createdAt: currentRel.createdAt,
+            createdAt: currentRel.createdAt ?? now,
             now,
             changedBy: extendedRelation.changedBy || null,
           };
@@ -2824,7 +2852,7 @@ export class Neo4jStorageProvider implements StorageProvider {
           const entities = (await Promise.all(entityPromises)).filter(Boolean);
 
           // Return only valid entities
-          return entities.filter(entity => entity?.validTo === null).slice(0, limit);
+          return entities.filter(entity => entity?.validTo == null).slice(0, limit);
         }
 
         logger.debug('Neo4jStorageProvider: No results from vector search');
@@ -3493,7 +3521,7 @@ export class Neo4jStorageProvider implements StorageProvider {
         // Use UNWIND for bulk insert
         const session = await this.connectionManager.getSession();
         try {
-          const txc = session.beginTransaction(this.txConfig);
+          const txc = await this.beginWrite(session);
 
           try {
             // Names that already have a live version must be VERSIONED, not
@@ -3634,7 +3662,7 @@ export class Neo4jStorageProvider implements StorageProvider {
       for (const chunk of chunks) {
         const session = await this.connectionManager.getSession();
         try {
-          const txc = session.beginTransaction(this.txConfig);
+          const txc = await this.beginWrite(session);
 
           try {
             const now = Date.now();
@@ -3740,7 +3768,7 @@ export class Neo4jStorageProvider implements StorageProvider {
       for (const chunk of chunks) {
         const session = await this.connectionManager.getSession();
         try {
-          const txc = session.beginTransaction(this.txConfig);
+          const txc = await this.beginWrite(session);
 
           try {
             const inputs: EntityVersionInput[] = [];
@@ -3874,7 +3902,7 @@ export class Neo4jStorageProvider implements StorageProvider {
       for (const chunk of chunks) {
         const session = await this.connectionManager.getSession();
         try {
-          const txc = session.beginTransaction(this.txConfig);
+          const txc = await this.beginWrite(session);
 
           try {
             const inputs: EntityVersionInput[] = chunk.map(update => ({

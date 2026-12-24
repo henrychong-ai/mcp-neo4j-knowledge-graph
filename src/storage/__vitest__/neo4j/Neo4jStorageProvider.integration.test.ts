@@ -1,0 +1,299 @@
+/**
+ * Storage rules checked against a real Neo4j. Mocked tests can only check the
+ * Cypher text; both production data faults (v2.9.0) were in what it did.
+ */
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import {
+  connectLiveDatabase,
+  liveDatabaseConfig,
+  liveDatabaseEnabled,
+  uniqueName,
+} from '../../../__test-utils__/liveDatabase.js';
+import { runRepair } from '../../../cli/repair-relationships.js';
+import type { Relation } from '../../../types/relation.js';
+import type { Neo4jConnectionManager } from '../../neo4j/Neo4jConnectionManager.js';
+import { Neo4jSchemaManager } from '../../neo4j/Neo4jSchemaManager.js';
+import { Neo4jStorageProvider } from '../../neo4j/Neo4jStorageProvider.js';
+
+describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', () => {
+  let db: Neo4jConnectionManager;
+  let store: Neo4jStorageProvider;
+
+  const count = async (query: string, params: Record<string, unknown>): Promise<number> => {
+    const result = await db.executeQuery(`${query} AS n`, params);
+    return Number(result.records[0]?.get('n'));
+  };
+  const liveVersions = (name: string) =>
+    count('MATCH (e:Entity {name: $name}) WHERE e.validTo IS NULL RETURN count(e)', { name });
+  const allVersions = (name: string) =>
+    count('MATCH (e:Entity {name: $name}) RETURN count(e)', { name });
+  const liveLinks = (from: string, to: string) =>
+    count(
+      `MATCH (a:Entity {name: $from})-[r:RELATES_TO]->(b:Entity {name: $to})
+       WHERE r.validTo IS NULL AND a.validTo IS NULL AND b.validTo IS NULL RETURN count(r)`,
+      { from, to }
+    );
+  const linkedPair = async (): Promise<[string, string]> => {
+    const a = uniqueName('a');
+    const b = uniqueName('b');
+    await store.createEntities([
+      { name: a, entityType: 'test', observations: ['a0'] },
+      { name: b, entityType: 'test', observations: ['b0'] },
+    ]);
+    await store.createRelations([{ from: a, to: b, relationType: 'knows' }]);
+    return [a, b];
+  };
+
+  beforeAll(async () => {
+    db = connectLiveDatabase();
+    await new Neo4jSchemaManager(db, liveDatabaseConfig()).initializeSchema(false);
+    store = new Neo4jStorageProvider({ config: liveDatabaseConfig(), connectionManager: db });
+  }, 60_000);
+
+  afterAll(async () => {
+    await db.executeQuery("MATCH (e:Entity) WHERE e.name STARTS WITH 'it-' DETACH DELETE e", {});
+    await db.close();
+  });
+
+  it('stores an entity and reads it back', async () => {
+    const name = uniqueName('round-trip');
+    await store.createEntities([
+      { name, entityType: 'person', observations: ['one', 'two'], domain: 'work' },
+    ]);
+
+    expect(await store.getEntity(name)).toMatchObject({
+      name,
+      entityType: 'person',
+      observations: ['one', 'two'],
+      domain: 'work',
+    });
+  });
+
+  it('adding an observation closes the old version and keeps the relationship', async () => {
+    const [a, b] = await linkedPair();
+    await store.addObservations([{ entityName: a, contents: ['a1'] }]);
+
+    expect(await liveVersions(a)).toBe(1);
+    expect(await allVersions(a)).toBe(2);
+    expect(await liveLinks(a, b)).toBe(1);
+    expect((await store.getEntity(a)).observations).toEqual(['a0', 'a1']);
+    const history = await store.getEntityHistory(a);
+    expect(history.map(v => v.observations)).toEqual([['a0'], ['a0', 'a1']]);
+  });
+
+  it.each([
+    [
+      'addObservations',
+      (names: string[], i: number) =>
+        store.addObservations(names.map(entityName => ({ entityName, contents: [`n${i}`] }))),
+    ],
+    [
+      'addObservationsBatch',
+      (names: string[], i: number) =>
+        store.addObservationsBatch(
+          names.map(entityName => ({ entityName, observations: [`n${i}`] }))
+        ),
+    ],
+    [
+      'updateEntitiesBatch',
+      (names: string[], i: number) =>
+        store.updateEntitiesBatch(names.map(name => ({ name, entityType: `t${i}` }))),
+    ],
+    [
+      'createEntitiesBatch over existing names',
+      (names: string[], i: number) =>
+        store.createEntitiesBatch(
+          names.map(name => ({ name, entityType: 'test', observations: [`n${i}`] }))
+        ),
+    ],
+  ])('%s on both ends of a relationship never doubles it', async (_label, change) => {
+    const [a, b] = await linkedPair();
+    for (let i = 0; i < 6; i++) {
+      await change([a, b], i);
+    }
+
+    expect(await allVersions(a)).toBe(7);
+    expect(await liveVersions(a)).toBe(1);
+    expect(await liveVersions(b)).toBe(1);
+    expect(await liveLinks(a, b)).toBe(1);
+  });
+
+  it('a write closes every live version of a name, not just one', async () => {
+    const name = uniqueName('multi-live');
+    await store.createEntities([{ name, entityType: 'test', observations: ['x'] }]);
+    await db.executeQuery(
+      `MATCH (e:Entity {name: $name}) CREATE (c:Entity) SET c = properties(e), c.id = 'copy-' + e.id`,
+      { name }
+    );
+    expect(await liveVersions(name)).toBe(2);
+
+    await store.addObservations([{ entityName: name, contents: ['y'] }]);
+    expect(await liveVersions(name)).toBe(1);
+  });
+
+  it('parallel writers to one entity lose nothing', async () => {
+    const name = uniqueName('parallel');
+    await store.createEntities([{ name, entityType: 'test', observations: [] }]);
+    const notes = Array.from({ length: 8 }, (_, i) => `note-${i}`);
+    await Promise.all(
+      notes.map(note => store.addObservations([{ entityName: name, contents: [note] }]))
+    );
+
+    expect(await liveVersions(name)).toBe(1);
+    expect((await store.getEntity(name)).observations.toSorted()).toEqual(notes);
+  });
+
+  it('parallel writers to both ends of a relationship keep it', async () => {
+    const [a, b] = await linkedPair();
+    await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        store.addObservations([{ entityName: i % 2 ? a : b, contents: [`note-${i}`] }])
+      )
+    );
+
+    expect(await liveVersions(a)).toBe(1);
+    expect(await liveVersions(b)).toBe(1);
+    expect(await liveLinks(a, b)).toBe(1);
+    expect((await store.getEntity(a)).observations).toHaveLength(6);
+    expect((await store.getEntity(b)).observations).toHaveLength(6);
+  });
+
+  it('parallel creates of one new name leave one live version', async () => {
+    const name = uniqueName('create-race');
+    await Promise.all(
+      Array.from({ length: 6 }, () =>
+        store.createEntitiesBatch([{ name, entityType: 'test', observations: ['same'] }])
+      )
+    );
+
+    expect(await liveVersions(name)).toBe(1);
+  });
+
+  it.each([
+    ['createRelations', (r: Relation) => store.createRelations([r])],
+    ['createRelationsBatch', (r: Relation) => store.createRelationsBatch([r])],
+  ])('%s links only the current versions', async (_label, create) => {
+    const [a, b] = await linkedPair();
+    for (let i = 0; i < 3; i++) {
+      await store.addObservations([a, b].map(entityName => ({ entityName, contents: [`v${i}`] })));
+    }
+    await create({ from: a, to: b, relationType: 'likes' });
+
+    const links =
+      'MATCH (:Entity {name: $a})-[r:RELATES_TO {relationType: $t}]->() RETURN count(r)';
+    expect(await count(links, { a, t: 'likes' })).toBe(1);
+    await store.updateRelation({ from: a, to: b, relationType: 'likes', strength: 0 });
+    expect(await count(links, { a, t: 'likes' })).toBe(2);
+    expect((await store.getRelation(a, b, 'likes'))?.strength).toBe(0);
+  });
+
+  it('creating an existing entity again keeps what the call leaves out', async () => {
+    const name = uniqueName('re-create');
+    await store.createEntities([
+      { name, entityType: 'test', observations: ['keep me'], domain: 'work' },
+    ]);
+    await store.createEntities([{ name, entityType: 'renamed', observations: [] }]);
+
+    expect(await store.getEntity(name)).toMatchObject({
+      entityType: 'renamed',
+      observations: ['keep me'],
+      domain: 'work',
+    });
+  });
+
+  it('deleting an observation keeps the others and the relationship', async () => {
+    const [a, b] = await linkedPair();
+    await store.addObservations([{ entityName: a, contents: ['a1', 'a2'] }]);
+    await store.deleteObservations([{ entityName: a, observations: ['a1'] }]);
+
+    expect((await store.getEntity(a)).observations).toEqual(['a0', 'a2']);
+    expect(await liveLinks(a, b)).toBe(1);
+  });
+
+  it('updating a relationship keeps one live version and its history', async () => {
+    const [a, b] = await linkedPair();
+    await store.updateRelation({ from: a, to: b, relationType: 'knows', strength: 0.4 });
+
+    expect(await liveLinks(a, b)).toBe(1);
+    expect((await store.getRelation(a, b, 'knows'))?.strength).toBe(0.4);
+    expect(await store.getRelationHistory(a, b, 'knows')).toHaveLength(2);
+  });
+
+  it('shows the graph as it was at an earlier time', async () => {
+    const name = uniqueName('time');
+    await store.createEntities([{ name, entityType: 'test', observations: ['before'] }]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const then = Date.now();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await store.addObservations([{ entityName: name, contents: ['after'] }]);
+
+    const past = (await store.getGraphAtTime(then)).entities.find(e => e.name === name);
+    expect(past?.observations).toEqual(['before']);
+  });
+
+  it('finds an entity by the text of an observation', async () => {
+    const name = uniqueName('search');
+    const token = uniqueName('needle');
+    await store.createEntities([{ name, entityType: 'test', observations: [`has ${token}`] }]);
+
+    expect((await store.searchNodes(token)).entities.map(e => e.name)).toEqual([name]);
+  });
+
+  it('finds the nearest embedding and refuses one of the wrong size', async () => {
+    const [near, far] = [uniqueName('near'), uniqueName('far')];
+    const size = liveDatabaseConfig().vectorDimensions;
+    const axis = (n: number) => Array.from({ length: size }, (_, i) => (i === n ? 1 : 0));
+    const embedding = (vector: number[]) => ({ vector, model: 'test', lastUpdated: Date.now() });
+    await store.createEntities([
+      { name: near, entityType: 'test', observations: ['n'] },
+      { name: far, entityType: 'test', observations: ['f'] },
+    ]);
+    await store.updateEntityEmbedding(near, embedding(axis(size - 1)));
+    await store.updateEntityEmbedding(far, embedding(axis(size - 2)));
+
+    await expect
+      .poll(async () => (await store.findSimilarEntities(axis(size - 1), 1))[0]?.name, {
+        timeout: 15_000,
+      })
+      .toBe(near);
+    await expect(store.updateEntityEmbedding(near, embedding([1, 2, 3]))).rejects.toThrow(
+      /dimension/i
+    );
+  }, 30_000);
+
+  it('deleting an entity hides it and its relationships', async () => {
+    const [a, b] = await linkedPair();
+    await store.deleteEntities([a]);
+
+    expect(await store.getEntity(a)).toBeNull();
+    expect(await liveLinks(a, b)).toBe(0);
+    expect(await store.getEntity(b)).not.toBeNull();
+  });
+
+  it('repair removes copied relationships and extra live versions', async () => {
+    const [a, b] = await linkedPair();
+    await db.executeQuery(
+      `MATCH (x:Entity {name: $a})-[r:RELATES_TO]->(y:Entity {name: $b})
+       UNWIND range(1, 40) AS i CREATE (x)-[c:RELATES_TO]->(y) SET c = properties(r)`,
+      { a, b }
+    );
+    await db.executeQuery(
+      `MATCH (e:Entity {name: $a}) CREATE (c:Entity) SET c = properties(e), c.id = 'copy-' + e.id`,
+      { a }
+    );
+    const options = { batchSize: 10, json: false, passes: 3 };
+    const session = await db.getSession();
+    try {
+      await runRepair(session, { ...options, apply: true });
+      const after = await runRepair(session, { ...options, apply: false });
+      expect(after.totalAffected).toBe(0);
+    } finally {
+      await session.close();
+    }
+
+    expect(await liveVersions(a)).toBe(1);
+    expect(await liveLinks(a, b)).toBe(1);
+    expect((await store.getEntity(a)).observations).toEqual(['a0']);
+  }, 60_000);
+});

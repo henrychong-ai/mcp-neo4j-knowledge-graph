@@ -2,24 +2,19 @@
  * @vitest-environment node
  */
 import { describe, it, expect, afterAll, beforeAll } from 'vitest';
-import { Neo4jConnectionManager } from '../../neo4j/Neo4jConnectionManager';
+import { connectLiveDatabase, liveDatabaseEnabled } from '../../../__test-utils__/liveDatabase.js';
+import type { Neo4jConnectionManager } from '../../neo4j/Neo4jConnectionManager';
 import { Neo4jSchemaManager } from '../../neo4j/Neo4jSchemaManager';
 
 // Skip integration tests unless TEST_INTEGRATION=true
-const isIntegrationTest = process.env.TEST_INTEGRATION === 'true';
-const describeIntegration = isIntegrationTest ? describe : describe.skip;
+const describeIntegration = liveDatabaseEnabled ? describe : describe.skip;
 
 describeIntegration('Neo4j Integration Test', () => {
   let connectionManager: Neo4jConnectionManager;
   let schemaManager: Neo4jSchemaManager;
 
   beforeAll(() => {
-    connectionManager = new Neo4jConnectionManager({
-      uri: 'bolt://localhost:7687',
-      username: 'neo4j',
-      password: 'memento_password',
-      database: 'neo4j',
-    });
+    connectionManager = connectLiveDatabase();
     schemaManager = new Neo4jSchemaManager(connectionManager);
   });
 
@@ -55,8 +50,10 @@ describeIntegration('Neo4j Integration Test', () => {
       schemaManager.createVectorIndex('test_vector_index', 'TestEntity', 'embedding', 128)
     ).resolves.not.toThrow();
 
-    // Verify the index exists
-    const exists = await schemaManager.vectorIndexExists('test_vector_index');
-    expect(exists).toBe(true);
+    // It reads as existing once it is ONLINE, shortly after it is created
+    await expect
+      .poll(() => schemaManager.vectorIndexExists('test_vector_index'), { timeout: 10_000 })
+      .toBe(true);
+    await schemaManager.dropIndexIfExists('test_vector_index');
   });
 });
