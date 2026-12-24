@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.12.3] - 2026-12-25
+
+### Fixed
+
+- **`semantic_search` with a domain could return few or no results although good matches existed.** The search took the nearest `limit` entities of the whole graph and then dropped those of other domains. It now returns the best `limit` entities of that domain, whenever that many exist. The same holds for `include_null_domain`.
+- **`semantic_search` ignored `entity_types` when the vector search worked.** It now applies them, alone or together with a domain.
+- **Past versions of an entity took places in the result.** They keep their embedding, so an entity that changed often could fill the search with its own history, and fewer results came back. This also affected searches without a filter, and `findSimilarEntities` of the storage provider.
+- An entity that still has several live versions, left by writers from before 2.12.0, is returned once by `semantic_search` and `search_nodes`, and no longer takes the place of another. `kg:repair`, or the next write to that entity, merges them.
+
+### Changed
+
+- A search with a domain or entity types that match up to 10,000 entities compares the query with each of them, which is exact. It reads more than an index query does, so on a large domain it can take longer. Other searches use the vector index as before, and ask it for more candidates only when too few can be used.
+- Counting and comparing each stop after 15 seconds, or after `NEO4J_TX_TIMEOUT_MS` if that is shorter. The server then logs a warning, and the result can be short.
+- The comparison needs Neo4j 5.18 or later. On 5.13 to 5.17 a filtered search looks at up to 10,000 candidates from the index.
+- Scores keep their scale, so `min_similarity` means the same.
+
 ## [2.12.2] - 2026-12-24
 
 ### Fixed

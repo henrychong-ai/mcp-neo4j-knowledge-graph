@@ -24,6 +24,7 @@ import { type Neo4jConfig, type Neo4jConfigInput, resolveNeo4jConfig } from './N
 import { Neo4jConnectionManager } from './Neo4jConnectionManager.js';
 import { Neo4jSchemaManager } from './Neo4jSchemaManager.js';
 import { Neo4jVectorStore } from './Neo4jVectorStore.js';
+import { findNearestEntities, type NearestEntity } from './nearestEntities.js';
 
 /** Create first versions of new entities, one row per entity. */
 const CREATE_ENTITIES_QUERY = `
@@ -436,6 +437,22 @@ export class Neo4jStorageProvider implements StorageProvider {
   }
 
   /**
+   * Keep one entity per name. A name can still have several live versions, left by
+   * writers from before v2.12.0, and openNodes() returns them all: keep the one the
+   * search matched, or the first when a write has replaced it since.
+   */
+  private keepMatchedVersions(graph: KnowledgeGraph, matched: NearestEntity[]): KnowledgeGraph {
+    const matchedIds = new Map(matched.map(({ name, id }) => [name, id]));
+    const byName = new Map<string, ExtendedEntity>();
+    for (const entity of graph.entities as ExtendedEntity[]) {
+      if (!byName.has(entity.name) || entity.id === matchedIds.get(entity.name)) {
+        byName.set(entity.name, entity);
+      }
+    }
+    return { ...graph, entities: [...byName.values()], total: byName.size };
+  }
+
+  /**
    * Initialize Neo4j schema
    */
   private async initializeSchema(): Promise<void> {
@@ -767,13 +784,12 @@ export class Neo4jStorageProvider implements StorageProvider {
       // Direct callers: a NaN limit now yields LIMIT 0 (empty result) instead of the
       // old falsy-collapse to 10; KnowledgeGraphManager normalises non-finite limits
       // to undefined before they reach this method.
-      const rawLimit = options.limit ?? 10;
+      const limit = Math.floor(options.limit ?? 10);
       const parameters: Record<string, unknown> = {
         query: containsText(String(query)),
         // Observations stored as JSON text, where a quote, backslash or line break
         // is escaped. Those stored as a list are matched with `query`.
         observationQuery: containsText(JSON.stringify(String(query)).slice(1, -1)),
-        limit: neo4j.int(Math.floor(rawLimit)),
       };
 
       // Add entity type filter if provided
@@ -812,14 +828,28 @@ export class Neo4jStorageProvider implements StorageProvider {
         LIMIT $limit
       `;
 
-      // Execute the search
-      const result = await this.connectionManager.executeQuery(searchQuery, parameters);
-
-      // Process entity results
-      const entities = result.records.map(record => {
-        const node = record.get('e').properties;
-        return this.nodeToEntity(node);
-      });
+      // One entity per name: a name can still have several live versions, left by
+      // writers from before v2.12.0. Search again only if they took up places.
+      let entities: ExtendedEntity[];
+      for (let rows = limit; ; rows *= 2) {
+        const { records } = await this.connectionManager.executeQuery(searchQuery, {
+          ...parameters,
+          limit: neo4j.int(rows),
+        });
+        const newest = new Map<string, ExtendedEntity>();
+        for (const record of records) {
+          const entity = this.nodeToEntity(record.get('e').properties);
+          const other = newest.get(entity.name);
+          if (!other || (entity.validFrom ?? 0) > (other.validFrom ?? 0)) {
+            newest.set(entity.name, entity);
+          }
+        }
+        entities = [...newest.values()].slice(0, limit);
+        const noneRepeated = newest.size === records.length;
+        if (noneRepeated || newest.size >= limit || records.length < rows) {
+          break;
+        }
+      }
 
       // Get relations between found entities
       const entityNames = entities.map(e => e.name);
@@ -2859,55 +2889,23 @@ export class Neo4jStorageProvider implements StorageProvider {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   async findSimilarEntities(queryVector: number[], limit = 10): Promise<any[]> {
     try {
-      // Direct vector search implementation using the approach proven to work in our test script
-      logger.debug(`Neo4jStorageProvider: Using direct vector search with ${limit} limit`);
-
       const session = await this.connectionManager.getSession();
 
       try {
-        const result = await session.run(
-          `
-          CALL db.index.vector.queryNodes(
-            'entity_embeddings',
-            $limit,
-            $embedding
-          )
-          YIELD node, score
-          RETURN node.name AS name, node.entityType AS entityType, score
-          ORDER BY score DESC
-        `,
-          {
-            limit: neo4j.int(Math.floor(limit)),
-            embedding: queryVector,
-          }
+        const nearest = await findNearestEntities(
+          session,
+          { vector: queryVector, limit: Math.floor(limit) },
+          this.txConfig.timeout
         );
+        logger.debug(`Neo4jStorageProvider: Direct vector search found ${nearest.length} results`);
 
-        const foundResults = result.records.length;
-        logger.debug(`Neo4jStorageProvider: Direct vector search found ${foundResults} results`);
-
-        if (foundResults > 0) {
-          // Convert to entity objects
-          const entityPromises = result.records.map(async record => {
-            const entityName = record.get('name');
-            const score = record.get('score');
-            const entity = await this.getEntity(entityName);
-            if (entity) {
-              return {
-                ...entity,
-                score,
-              };
-            }
-            return null;
-          });
-
-          const entities = (await Promise.all(entityPromises)).filter(Boolean);
-
-          // Return only valid entities
-          return entities.filter(entity => entity?.validTo == null).slice(0, limit);
-        }
-
-        logger.debug('Neo4jStorageProvider: No results from vector search');
-        return [];
+        const entities = await Promise.all(
+          nearest.map(async ({ name, score }) => {
+            const entity = await this.getEntity(name);
+            return entity ? { ...entity, score } : null;
+          })
+        );
+        return entities.filter(Boolean);
       } finally {
         await session.close();
       }
@@ -3098,62 +3096,37 @@ export class Neo4jStorageProvider implements StorageProvider {
           minSimilarity,
         });
 
-        // DIRECT VECTOR SEARCH IMPLEMENTATION
-        // Instead of using findSimilarEntities - which isn't working in the MCP context
-        // we'll directly use the working technique from our test script
         try {
           const session = await this.connectionManager.getSession();
 
           try {
-            // Build domain filter if provided
-            let domainFilter = '';
-            if (options.includeNullDomain) {
-              domainFilter = 'AND node.domain IS NULL';
-            } else if (options.domain) {
-              domainFilter = 'AND node.domain = $domain';
-            }
-            const queryParams: Record<string, unknown> = {
-              limit: neo4j.int(searchLimit),
-              embedding: options.queryVector,
-              minScore: minSimilarity,
-            };
-            if (options.domain && !options.includeNullDomain) {
-              queryParams['domain'] = options.domain;
-            }
-
-            const vectorResult = await session.run(
-              `
-              CALL db.index.vector.queryNodes(
-                'entity_embeddings',
-                $limit,
-                $embedding
-              )
-              YIELD node, score
-              WHERE score >= $minScore ${domainFilter}
-              RETURN node.name AS name, node.entityType AS entityType, score
-              ORDER BY score DESC
-            `,
-              queryParams
+            const nearest = await findNearestEntities(
+              session,
+              {
+                vector: options.queryVector,
+                limit: searchLimit,
+                minSimilarity,
+                entityTypes: options.entityTypes,
+                domain: options.domain,
+                includeNullDomain: options.includeNullDomain,
+              },
+              this.txConfig.timeout
             );
 
-            const foundResults = vectorResult.records.length;
             logger.debug(
-              `Neo4jStorageProvider: Direct vector search found ${foundResults} results`
+              `Neo4jStorageProvider: Direct vector search found ${nearest.length} results`
             );
 
-            if (foundResults > 0) {
+            if (nearest.length > 0) {
               // Convert to EntityData objects with similarity scores
-              const vectorSearchResults = vectorResult.records.map(record => ({
-                id: record.get('name'),
-                similarity: record.get('score'),
-                metadata: {
-                  entityType: record.get('entityType'),
-                  searchMethod: 'vector',
-                },
+              const vectorSearchResults = nearest.map(({ name, entityType, score }) => ({
+                id: name,
+                similarity: score,
+                metadata: { entityType, searchMethod: 'vector' },
               }));
 
               const entityPromises = vectorSearchResults.map(async result => {
-                return this.getEntity(result.id as string);
+                return this.getEntity(result.id);
               });
 
               const entities = (await Promise.all(entityPromises)).filter(Boolean);
@@ -3266,7 +3239,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               // Get related relations for final entities, re-applying the
               // ranked order (openNodes does not preserve it) before caching
               const finalGraph = this.reorderEntitiesByRank(
-                await this.openNodes(finalEntityNames),
+                this.keepMatchedVersions(await this.openNodes(finalEntityNames), nearest),
                 finalEntityNames
               );
 

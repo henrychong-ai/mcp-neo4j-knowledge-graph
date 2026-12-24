@@ -18,6 +18,7 @@ import type { Neo4jConnectionManager } from '../../neo4j/Neo4jConnectionManager.
 import { Neo4jSchemaManager } from '../../neo4j/Neo4jSchemaManager.js';
 import { Neo4jStorageProvider } from '../../neo4j/Neo4jStorageProvider.js';
 import { Neo4jVectorStore } from '../../neo4j/Neo4jVectorStore.js';
+import { findNearestEntities } from '../../neo4j/nearestEntities.js';
 
 describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', () => {
   let db: Neo4jConnectionManager;
@@ -581,6 +582,179 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
       /dimension/i
     );
   }, 30_000);
+
+  describe('vector search with filters and past versions', () => {
+    const size = liveDatabaseEnabled ? liveDatabaseConfig().vectorDimensions : 0;
+    const wave = (step: number) => Array.from({ length: size }, (_, i) => Math.cos(i * step));
+    const [toward, away] = [wave(0.7), wave(1.9)];
+    /** A vector at about this cosine to `toward`, and not of unit length. */
+    const at = (cosine: number) =>
+      toward.map((x, i) => 3 * (cosine * x + Math.sqrt(1 - cosine ** 2) * (away[i] ?? 0)));
+    const add = (
+      rows: { name: string; cosine: number; type?: string; domain?: string; closed?: number }[]
+    ) =>
+      db.executeQuery(
+        `UNWIND $rows AS row
+         CREATE (e:Entity {id: randomUUID(), name: row.name, entityType: row.type,
+           domain: row.domain, observations: '[]', version: 1, createdAt: 1, updatedAt: 1,
+           validFrom: 1, validTo: row.closed, embedding: row.embedding})`,
+        {
+          rows: rows.map(({ name, cosine, type = 'note', domain = null, closed = null }) => ({
+            name,
+            type,
+            domain,
+            closed,
+            embedding: at(cosine),
+          })),
+        }
+      );
+    const search = async (options: Record<string, unknown>) =>
+      (
+        await store.semanticSearch('q', {
+          queryVector: toward,
+          enableHybridRetrieval: false,
+          useCache: false,
+          ...options,
+        })
+      ).entities.map(e => e.name);
+
+    const tag = uniqueName('nearest');
+    const [domain, other] = [`${tag}-domain`, `${tag}-other`];
+    const [type, rareType] = [`${tag}-type`, `${tag}-rare`];
+    const names = ['a', 'b', 'c', 'd'].map(suffix => `${tag}-${suffix}`);
+    const [a, b, c, d] = names;
+
+    beforeAll(async () => {
+      await add([
+        // 150 nearer entities, more than the first index query of a filtered search.
+        ...Array.from({ length: 150 }, (_, i) => ({
+          name: `${tag}-near-${i}`,
+          cosine: 0.85 + i / 3000,
+          domain: other,
+        })),
+        { name: `${tag}-other-type`, cosine: 0.8, domain: other, type },
+        { name: a, cosine: 0.4, domain, type },
+        { name: b, cosine: 0.3, domain, type: rareType },
+        { name: c, cosine: 0.2, domain, type },
+        { name: d, cosine: 0.1, type: rareType },
+        // Past versions of `c`, which a search must neither return nor count.
+        ...Array.from({ length: 20 }, (_, i) => ({
+          name: c,
+          cosine: 0.7,
+          domain,
+          type,
+          closed: i + 2,
+        })),
+        { name: `${tag}-gone`, cosine: 0.75, domain, type, closed: 2 },
+      ]);
+    });
+
+    it.each([
+      ['a small domain far down the ranking', { domain }, [a, b, c]],
+      ['a limit', { domain, limit: 2 }, [a, b]],
+      ['entity types', { entityTypes: [rareType] }, [b, d]],
+      ['several entity types', { entityTypes: [rareType, 'absent'], limit: 1 }, [b]],
+      ['a domain and entity types', { domain, entityTypes: [type] }, [a, c]],
+      ['no domain, and entity types', { includeNullDomain: true, entityTypes: [rareType] }, [d]],
+      ['a minimum similarity', { domain, minSimilarity: 0.62 }, [a, b]],
+      ['a filter that nothing matches', { domain, entityTypes: ['absent'] }, []],
+    ])('returns every match, best first, for %s', async (_label, options, expected) => {
+      expect(await search(options)).toEqual(expected);
+      // The hybrid score can change the order, never the set.
+      const hybrid = await search({ ...options, enableHybridRetrieval: true });
+      expect(hybrid.toSorted()).toEqual([...expected].toSorted());
+    });
+
+    it('scores a filtered search as the index does', async () => {
+      const query = { vector: toward, limit: 10, domain };
+      const session = await db.getSession();
+      try {
+        const [best] = await findNearestEntities(session, query, 10_000);
+        expect(best).toMatchObject({ name: a, entityType: type });
+        expect(best?.score).toBeCloseTo(0.7, 1);
+        await expect
+          .poll(
+            async () => {
+              const { records } = await session.run(
+                `CALL db.index.vector.queryNodes('entity_embeddings', 500, $vector)
+                 YIELD node, score WHERE node.name = $a RETURN score`,
+                { vector: toward, a }
+              );
+              return Math.abs((records[0]?.get('score') ?? 9) - (best?.score ?? 0));
+            },
+            { timeout: 15_000 }
+          )
+          .toBeLessThan(0.02);
+      } finally {
+        await session.close();
+      }
+    }, 30_000);
+
+    it('skips embeddings the similarity functions refuse', async () => {
+      const [good, zero, short] = ['good', 'zero', 'short'].map(uniqueName);
+      const odd = uniqueName('odd');
+      await add([good, zero, short].map(name => ({ name, cosine: 0.5, domain: odd })));
+      await db.executeQuery('MATCH (e:Entity {name: $zero}) SET e.embedding = $vector', {
+        zero,
+        vector: toward.map(() => 0),
+      });
+      await db.executeQuery('MATCH (e:Entity {name: $short}) SET e.embedding = [1.0]', { short });
+
+      expect(await search({ domain: odd })).toEqual([good]);
+    });
+
+    it('returns a name with several live versions once, as the version that matched', async () => {
+      const [twice, twiceDomain] = [uniqueName('twice'), uniqueName('domain')];
+      await add([
+        { name: twice, cosine: 0.5, domain: twiceDomain, type: 'first' },
+        { name: twice, cosine: 0.4, domain: twiceDomain, type: 'second' },
+        { name: `${twice}-z`, cosine: 0.3, domain: twiceDomain },
+      ]);
+
+      expect(await search({ domain: twiceDomain, limit: 2 })).toEqual([twice, `${twice}-z`]);
+      const { entities } = await store.semanticSearch('q', {
+        queryVector: toward,
+        domain: twiceDomain,
+        entityTypes: ['second'],
+      });
+      expect(entities.map(e => e.entityType)).toEqual(['second']);
+      const byText = await store.searchNodes(twice, { domain: twiceDomain, limit: 2 });
+      expect(byText.entities.map(e => e.name).toSorted()).toEqual([twice, `${twice}-z`]);
+    });
+
+    it('an unfiltered search is not crowded out by past versions', async () => {
+      const [edited, second] = [uniqueName('edited'), uniqueName('second')];
+      await add([
+        { name: edited, cosine: 0.99 },
+        { name: second, cosine: 0.95 },
+        ...Array.from({ length: 30 }, (_, i) => ({
+          name: edited,
+          cosine: 0.999 - i / 10_000,
+          closed: i + 2,
+        })),
+      ]);
+
+      await expect.poll(() => search({ limit: 2 }), { timeout: 15_000 }).toEqual([edited, second]);
+    }, 30_000);
+
+    it('a filter and a limit above the reranker cap both hold through the manager', async () => {
+      const manager = new KnowledgeGraphManager({
+        storageProvider: store,
+        embeddingJobManager: {
+          embeddingService: { generateEmbedding: async () => toward },
+        } as never,
+        // Scores only the first two candidates, and prefers the second.
+        reranker: { enabled: true, topK: 1, topN: 2, rerank: async () => [1, 0] } as never,
+      });
+      const found = async (limit?: number) =>
+        (
+          await manager.search('q', { semanticSearch: true, hybridSearch: false, domain, limit })
+        ).entities.map(e => e.name);
+
+      expect(await found(3)).toEqual([b, a, c]);
+      expect(await found()).toEqual([b]);
+    });
+  });
 
   it('deleting an entity hides it and its relationships', async () => {
     const [a, b] = await linkedPair();

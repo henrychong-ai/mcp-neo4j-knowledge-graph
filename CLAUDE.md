@@ -158,6 +158,7 @@ npx vitest run --grep "temporal versioning"
 - **Neo4jConnectionManager**: Connection pooling and session management
 - **Neo4jSchemaManager**: Constraint and index management
 - **Neo4jVectorStore**: Vector similarity search with Neo4j vector indexes
+- **nearestEntities**: The vector search behind `semantic_search`, with its filters
 - **Neo4jConfig**: Configuration defaults and types
 
 **MCP Server** (`src/server/`)
@@ -348,6 +349,10 @@ Test files use Vitest with comprehensive mocking:
 - **Dist-tag**: `npm publish --access public --provenance`; a version containing `-` is published with `--tag next`
 
 ## Version History & Recent Bugfixes
+
+### v2.12.3 (2026-12-25) - Search Filters
+
+`semantic_search` applies `domain`, `entity_types` and `min_similarity` in the search, so it returns the best `limit` matches whenever that many exist. Past versions of an entity no longer take places. Full detail in CHANGELOG.md.
 
 ### v2.12.2 (2026-12-24) - Embedding Command, Basic Search, Vector Store Fallback
 
@@ -729,6 +734,8 @@ services:
 - **keepAlive:false transport agents**: `RerankerService` and `OpenAIEmbeddingService` each create their own axios instance with `keepAlive: false` `node:http`/`node:https` agents (inline per file, deliberately no shared util) — the shared default keep-alive agent's half-open socket made every rerank call after a multi-second recall gap time out and silently fail open.
 - **Full-ordering rerank + caller-side trim**: `RerankerService.rerank()` returns the complete defensively score-sorted ordering (no topK early-break); `KnowledgeGraphManager.maybeRerank` owns the trim to the return count and appends any unscored tail (candidates beyond `RERANK_TOP_N`) in recall order.
 - **Provider preserves rank order through hydration**: `Neo4jStorageProvider.semanticSearch` reorders `openNodes()` results to match the ranked name list (hybrid and non-hybrid paths) — recall order is meaningful, and fail-open returns hybrid-ordered results sliced to the return count.
+- **Never filter the rows of `db.index.vector.queryNodes` without asking for more (v2.12.3).** The index knows no filter, and closed versions keep their embedding, so its nearest `limit` nodes can hold no usable entity. `findNearestEntities` (`src/storage/neo4j/nearestEntities.ts`) owns this. A filter that matches up to 10,000 entities compares the query with each; otherwise it widens the index query up to 10,000 candidates, then compares. Keep every step bounded.
+- **`vector.similarity.cosine` gives the index's score, `(cos+1)/2`, but needs Neo4j 5.18.** Take the function from the index options, not from the config. It accepts only vectors of the same size and not all zeros, and one bad stored vector would fail the whole query, so test for both inside a `CASE`.
 - **`min_similarity` default 0** (disabled): threshold applies to Neo4j's `(cos+1)/2` normalised score; defaults resolve with `??` so an explicit `0` works.
 
 ### BigInt Handling in Neo4j Operations

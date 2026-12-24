@@ -893,6 +893,7 @@ describe('Neo4jStorageProvider', () => {
         if (key === 'name') return name;
         if (key === 'entityType') return 'test';
         if (key === 'score') return score;
+        if (key === 'matches') return true;
         return null;
       },
     });

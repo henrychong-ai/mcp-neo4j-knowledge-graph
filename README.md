@@ -132,7 +132,7 @@ This MCP server uses Neo4j as its storage backend, providing a unified solution 
 
 ### Prerequisites
 
-- Neo4j 5.13+ (required for vector search capabilities)
+- Neo4j 5.13+ (required for vector search capabilities). From 5.18, a filtered `semantic_search` is exact; before that it can miss matches in a large graph
 
 ### Neo4j Desktop Setup (Recommended)
 
@@ -657,7 +657,7 @@ The following tools are available to LLM client hosts through the Model Context 
     - `query` (string): The text query to search for semantically
     - `limit` (number, optional): Maximum results to return (default: 10; with a reranker configured, default: 5 reranked best-first — an explicit `limit` is always honoured exactly)
     - `min_similarity` (number, optional): Minimum similarity threshold on Neo4j's normalised cosine scale (0.0-1.0, where 0.5 ≈ unrelated; default: 0 = disabled — see [Result counts, ordering & `min_similarity`](#result-counts-ordering--min_similarity))
-    - `entity_types` (string[], optional): Filter results by entity types. Known limit: applied only when the search falls back to text, not when the vector search works
+    - `entity_types` (string[], optional): Filter results by entity types
     - `domain` (string, optional): Filter by user-defined domain. Omit to search all domains
     - `hybrid_search` (boolean, optional): Combine keyword and semantic search (default: true)
     - `semantic_weight` (number, optional): Weight of semantic results in hybrid search (0.0-1.0, default: 0.6)
@@ -777,6 +777,12 @@ Two env knobs govern the reranker, and they mean different things:
 - **`RERANK_TOP_N`** (default **20**) — the *scoring-payload cap*: how many recall candidates are sent to the cross-encoder for scoring. It is **not** a return count. With an explicit `limit` larger than `RERANK_TOP_N`, the first `RERANK_TOP_N` candidates are cross-encoder-ordered and the unscored remainder is appended in recall order, so the `limit` contract always holds.
 
 **Ordering guarantees:** with a reranker, results are cross-encoder best-first (the response is defensively score-sorted server-side). Without a reranker — and on any reranker failure (fail-open) — results follow the hybrid-score order, which is preserved through entity hydration on both search paths (v2.7.0+).
+
+**Filters:** `domain`, `include_null_domain`, `entity_types` and `min_similarity` narrow the search itself, not its result: you get the best `limit` entities that match them all, whenever that many exist (v2.12.3+). Past versions of an entity take no places.
+
+- A `domain` or `entity_types` filter that matches up to 10,000 entities is exact: the query is compared with each of them.
+- A filter that matches more, or no filter, uses the vector index, which is approximate. When too few of its candidates can be used, the search asks for more, up to 10,000, and then compares the query with every match.
+- Counting and comparing each stop after 15 seconds. Only then, or on Neo4j before 5.18, can a result be shorter than it should be; the server logs a warning.
 
 **`min_similarity`:** the threshold applies to **Neo4j's normalised cosine score** — `(cosine + 1) / 2`, so 0.5 ≈ unrelated and 1.0 = identical. The default is **0 (disabled)**. Absolute floors are not meaningful on this scale for typical embedding models: measured with qwen3 embeddings, top-20 scores cluster around 0.71–0.90 for relevant *and* irrelevant queries alike, so any floor that blocks junk also blocks real queries. The parameter is retained per-call for power users (an explicit `0` works).
 
