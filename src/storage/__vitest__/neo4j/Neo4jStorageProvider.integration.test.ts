@@ -458,6 +458,53 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     ]);
   });
 
+  // Early versions and imports stored observations as a native list, not as JSON text.
+  it.each([
+    ['with an id', true],
+    ['from before versioning, without an id', false],
+  ])('finds and updates an entity whose observations are a list, %s', async (_label, hasId) => {
+    const [name, token] = [uniqueName('list'), uniqueName('needle')];
+    const observations = ['plain', String.raw`${token} f(x) "quoted" C:\temp`, 'one\ntwo'];
+    await db.executeQuery(
+      `CREATE (e:Entity {name: $name, entityType: 'test', domain: $name, observations: $observations,
+        version: 1, createdAt: 1, updatedAt: 1, validFrom: 1})
+       SET e.id = $id`,
+      { name, observations, id: hasId ? name : null }
+    );
+    const found = async (query: string) =>
+      (await store.searchNodes(query, { domain: name })).entities.map(e => e.observations);
+
+    for (const query of [
+      token.toUpperCase(),
+      'f(x)',
+      '"quoted"',
+      String.raw`C:\temp`,
+      'one\ntwo',
+    ]) {
+      expect(await found(query)).toEqual([observations]);
+    }
+    expect(await found('f.x')).toEqual([]);
+    expect(await found('absent')).toEqual([]);
+
+    await store.addObservations([{ entityName: name, contents: ['added'] }]);
+    expect(await found(token)).toEqual([[...observations, 'added']]);
+    expect(
+      await count(
+        `MATCH (e:Entity {name: $name})
+         WHERE e.validTo IS NULL AND e.observations IS :: STRING NOT NULL RETURN count(e)`,
+        { name }
+      )
+    ).toBe(1);
+  });
+
+  it('search works beside an entity that has no observations property', async () => {
+    const name = uniqueName('bare');
+    await db.executeQuery('CREATE (:Entity {name: $name, entityType: "test"})', { name });
+
+    expect((await store.searchNodes(name)).entities.map(e => e.observations)).toEqual([[]]);
+    expect((await store.searchNodes(uniqueName('absent'))).entities).toEqual([]);
+  });
+
   it('a basic search keeps to the limit and the entity types', async () => {
     const token = uniqueName('basic');
     const note = (suffix: string, entityType: string) => ({

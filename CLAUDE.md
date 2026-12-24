@@ -351,7 +351,7 @@ Test files use Vitest with comprehensive mocking:
 
 ### v2.12.2 (2026-12-24) - Embedding Command, Basic Search, Vector Store Fallback
 
-`embeddings:generate` embeds what the background jobs embed and checks the version before it saves. A basic `search()` honours `limit` and `entityTypes`. `Neo4jVectorStore.search` returns nothing or throws instead of returning unrelated entities. `create_entities_batch` sizes entities from the call. Full detail in CHANGELOG.md.
+`embeddings:generate` embeds what the background jobs embed and checks the version before it saves. A basic `search()` honours `limit` and `entityTypes`. `Neo4jVectorStore.search` returns nothing or throws instead of returning unrelated entities. `create_entities_batch` sizes entities from the call. Search finds observations that are stored as a list. Full detail in CHANGELOG.md.
 
 ### v2.12.1 (2026-12-24) - Stale Embeddings, Plain-Text Search, Number Settings
 
@@ -721,7 +721,7 @@ services:
   - **Domain:** omitted (or `undefined`) keeps the stored domain. An explicit `null` or `''` clears it; a non-empty string sets it. The batch path normalises `domain` to null on its rows for the fresh `CREATE`, so "was it supplied" is recorded from the raw input (`domainSuppliedRows`) — never infer it from the normalised row.
   - **entityType** is a required input and is always written.
   - Through v2.10.0 such a call wrote `[]` over the stored observations and reset the domain to null. A NEW name is unaffected: no observations is stored as `[]`, no domain as null.
-- **Observations are stored as a JSON string, never a Neo4j list.** `searchNodes` matches `e.observations` with `=~`, which silently matches nothing against a list. The query is plain text: it is JSON-escaped for observations, then escaped for the regular expression (`containsText`).
+- **Write observations as a JSON string; read both formats.** Early versions, imports and, before v2.12.2, updates of entities without an `id` stored a native Neo4j list, and nothing migrates it: an entity changes format at its next write. In TypeScript read them through `nodeToEntity` or `toCurrentEntityVersion`. In Cypher check the type first, inside a `CASE`: `=~` against a list silently matches nothing. A search query is plain text: it is JSON-escaped for a JSON string (not for a list), then escaped for the regular expression (`containsText`).
 - **Every `beginTransaction()` takes `this.txConfig`** (`NEO4J_TX_TIMEOUT_MS`, default 60 s). An untimed transaction holds write locks until the server kills it, and the production server had no `db.transaction.timeout`.
 
 ### Reranker & Ordering (v2.7.0)

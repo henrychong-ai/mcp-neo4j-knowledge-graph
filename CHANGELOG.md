@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Search missed observations that are stored as a list.** Current versions store them as JSON text, but early versions and imports could store a native Neo4j list, and those entities were found only by name and type. `search_nodes` and the keyword fallback of `semantic_search` now look in both. Stored data is not migrated: an entity's list becomes JSON text the next time its observations are written, and nothing in it is lost.
+- An update of an entity from before versioning, which has no `id`, stored its observations as a list. It now stores JSON text.
 - **`embeddings:generate` could save an embedding of old text.** It read every entity when the run started and saved by name. It now reads each entity just before embedding it, and saves only if that version is still the live one. An entity that changes in between is reported as failed; run the command again for it.
 - `embeddings:generate` embeds the same text as the background jobs: the name and type as well as the observations. Entities without observations are no longer skipped, and the model name is stored with the embedding.
 - `embeddings:generate` always checks the vector size, against 1536 when `NEO4J_VECTOR_DIMENSIONS` is not set. A vector index that it creates has the configured size.

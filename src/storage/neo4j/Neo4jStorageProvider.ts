@@ -769,8 +769,8 @@ export class Neo4jStorageProvider implements StorageProvider {
       const rawLimit = options.limit ?? 10;
       const parameters: Record<string, unknown> = {
         query: containsText(String(query)),
-        // Observations are stored as JSON text, where a quote, backslash or line
-        // break is escaped.
+        // Observations stored as JSON text, where a quote, backslash or line break
+        // is escaped. Those stored as a list are matched with `query`.
         observationQuery: containsText(JSON.stringify(String(query)).slice(1, -1)),
         limit: neo4j.int(Math.floor(rawLimit)),
       };
@@ -792,10 +792,18 @@ export class Neo4jStorageProvider implements StorageProvider {
         parameters['domain'] = options.domain;
       }
 
-      // Build the search query
+      // Build the search query. `=~` on a list is null, so each format needs its own
+      // test. CASE, because AND does not promise to check the type first.
       const searchQuery = `
         MATCH (e:Entity)
-        WHERE (e.name =~ $query OR e.entityType =~ $query OR e.observations =~ $observationQuery)
+        WHERE (e.name =~ $query OR e.entityType =~ $query OR
+          CASE
+            WHEN e.observations IS :: STRING NOT NULL
+              THEN e.observations =~ $observationQuery
+            WHEN e.observations IS :: LIST<STRING>
+              THEN any(o IN e.observations WHERE o =~ $query)
+            ELSE false
+          END)
         ${entityTypeFilter}
         ${domainFilter}
         AND e.validTo IS NULL
@@ -1332,9 +1340,8 @@ export class Neo4jStorageProvider implements StorageProvider {
         createdAt: current.createdAt,
         entityType: next.entityType ?? current.entityType,
         domain: next.domain === undefined ? current.domain : next.domain,
-        // Observations are stored as a JSON string throughout: `searchNodes`
-        // regex-matches `e.observations`, which silently matches nothing
-        // against a Neo4j list.
+        // Every write stores observations as JSON text, also for an entity that
+        // still had them as a list.
         observations: JSON.stringify(next.observations ?? current.observations),
         changedBy: next.changedBy ?? null,
         embedding: next.embedding ?? null,
@@ -1902,7 +1909,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               `,
               {
                 name: current.name,
-                observations: next.observations ?? current.observations,
+                observations: JSON.stringify(next.observations ?? current.observations),
               }
             );
           }
@@ -2052,7 +2059,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               `,
               {
                 name: current.name,
-                observations: next.observations ?? current.observations,
+                observations: JSON.stringify(next.observations ?? current.observations),
               }
             );
           }
@@ -3839,7 +3846,7 @@ export class Neo4jStorageProvider implements StorageProvider {
                 `,
                 {
                   name: current.name,
-                  observations: next.observations ?? current.observations,
+                  observations: JSON.stringify(next.observations ?? current.observations),
                 }
               );
             }
@@ -3979,7 +3986,7 @@ export class Neo4jStorageProvider implements StorageProvider {
                   name: current.name,
                   entityType: next.entityType ?? null,
                   domain: next.domain === undefined ? current.domain : next.domain,
-                  observations: next.observations ?? current.observations,
+                  observations: JSON.stringify(next.observations ?? current.observations),
                   now: Date.now(),
                 }
               );

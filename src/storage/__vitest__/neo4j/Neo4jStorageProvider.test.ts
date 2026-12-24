@@ -410,6 +410,23 @@ describe('Neo4jStorageProvider', () => {
       expect(result).toBeDefined();
       expect(result.entities).toBeDefined();
     });
+
+    it('matches observations stored as JSON text and as a list, each with its own pattern', async () => {
+      await storageProvider.searchNodes('a "b"');
+
+      const { calls } = vi.mocked(storageProvider.getConnectionManager().executeQuery).mock;
+      const [query, parameters] = calls.find(([text]) => text.includes('$observationQuery')) ?? [];
+      expect(query).toMatch(
+        /WHEN e\.observations IS :: STRING NOT NULL\s+THEN e\.observations =~ \$observationQuery/
+      );
+      expect(query).toMatch(
+        /WHEN e\.observations IS :: LIST<STRING>\s+THEN any\(o IN e\.observations WHERE o =~ \$query\)/
+      );
+      expect(parameters).toMatchObject({
+        query: '(?ius).*a "b".*',
+        observationQuery: String.raw`(?ius).*a \\"b\\".*`,
+      });
+    });
   });
 
   describe('openNodes', () => {

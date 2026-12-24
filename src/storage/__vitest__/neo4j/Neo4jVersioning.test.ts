@@ -283,7 +283,7 @@ class FakeGraph {
     }
 
     // --- legacy in-place observation update -------------------------------
-    if (query.includes('SET e.observations = $observations')) {
+    if (query.includes('e.observations = $observations')) {
       const node = this.liveNode(params.name as string);
       if (node) {
         node.observations = params.observations;
@@ -553,6 +553,62 @@ describe('Neo4j temporal versioning (v2.9.0)', () => {
 
       expect(results).toEqual([]);
       expect(graph.nodes).toHaveLength(0);
+    });
+  });
+
+  // Early versions and imports stored observations as a native list, not as JSON text.
+  describe('an entity whose observations are stored as a list', () => {
+    const stored = ['one', 'say "two"'];
+    const writes: [string, (p: Neo4jStorageProvider) => Promise<unknown>, string[]][] = [
+      [
+        'addObservations',
+        p => p.addObservations([{ entityName: 'Alpha', contents: ['three'] }]),
+        [...stored, 'three'],
+      ],
+      [
+        'addObservationsBatch',
+        p => p.addObservationsBatch([{ entityName: 'Alpha', observations: ['three'] }]),
+        [...stored, 'three'],
+      ],
+      [
+        'deleteObservations',
+        p => p.deleteObservations([{ entityName: 'Alpha', observations: ['one'] }]),
+        ['say "two"'],
+      ],
+      [
+        'updateEntitiesBatch',
+        p => p.updateEntitiesBatch([{ name: 'Alpha', domain: 'work' }]),
+        stored,
+      ],
+    ];
+
+    it.each(writes)('%s keeps them all, as JSON text', async (_label, write, expected) => {
+      graph.addNode({ name: 'Alpha', observations: stored });
+
+      await write(provider);
+
+      expect(graph.liveNodes('Alpha')).toHaveLength(1);
+      expect(graph.liveNode('Alpha')?.observations).toBe(JSON.stringify(expected));
+    });
+
+    it.each(writes)(
+      '%s does the same for an entity from before versioning, which has no id',
+      async (_label, write, expected) => {
+        graph.addNode({ name: 'Alpha', observations: stored }).id = null;
+
+        await write(provider);
+
+        expect(graph.nodes).toHaveLength(1);
+        expect(graph.liveNode('Alpha')?.observations).toBe(JSON.stringify(expected));
+      }
+    );
+
+    it('re-creating the entity without observations keeps them', async () => {
+      graph.addNode({ name: 'Alpha', observations: stored });
+
+      await provider.createEntities([{ name: 'Alpha', entityType: 'person', observations: [] }]);
+
+      expect(graph.liveNode('Alpha')?.observations).toBe(JSON.stringify(stored));
     });
   });
 
