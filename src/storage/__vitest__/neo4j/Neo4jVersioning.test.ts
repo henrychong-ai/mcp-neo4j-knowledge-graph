@@ -306,12 +306,12 @@ class FakeGraph {
       return { records: [record({ e: { properties: node } })] };
     }
 
-    // --- createEntitiesBatch fresh CREATE ---------------------------------
+    // --- fresh CREATE, both create paths -----------------------------------
     if (query.includes('UNWIND $entities AS entity') && query.includes('CREATE (e:Entity {')) {
-      for (const entity of params.entities as Partial<FakeNode> & { name: string }[]) {
-        this.addNode(entity as Partial<FakeNode> & { name: string });
-      }
-      return { records: [] };
+      const nodes = (params.entities as (Partial<FakeNode> & { name: string })[]).map(entity =>
+        this.addNode(entity)
+      );
+      return { records: nodes.map(node => record({ e: { properties: node } })) };
     }
 
     return { records: [] };

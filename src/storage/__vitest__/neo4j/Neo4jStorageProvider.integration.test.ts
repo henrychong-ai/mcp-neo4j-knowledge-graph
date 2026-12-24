@@ -220,6 +220,16 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     const history = await store.getEntityHistory(name);
     expect(history.map(v => v.observations.length)).toEqual([1, 2, 3]);
     expect(history.every(v => v.validTo == null || v.validTo > v.validFrom)).toBe(true);
+
+    const [a, b] = await linkedPair();
+    await db.executeQuery(
+      'MATCH (:Entity {name: $a})-[r:RELATES_TO]->() SET r.validFrom = timestamp() + 5000',
+      { a }
+    );
+    await store.updateRelation({ from: a, to: b, relationType: 'knows', strength: 1 });
+    const versions = await store.getRelationHistory(a, b, 'knows');
+    expect(versions).toHaveLength(2);
+    expect(versions.at(-1)?.strength).toBe(1);
   });
 
   it('a write closes every live version of a name, not just one', async () => {
@@ -236,6 +246,42 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     await store.addObservations([{ entityName: name, contents: ['y'] }]);
     expect(await liveVersions(name)).toBe(1);
     expect((await store.getEntity(name)).observations).toEqual(['x', 'only here', 'y']);
+  });
+
+  it('merges several live versions even when the write adds nothing new', async () => {
+    const name = uniqueName('multi-live-same');
+    await store.createEntities([{ name, entityType: 'test', observations: ['x'] }]);
+    await db.executeQuery(
+      `MATCH (e:Entity {name: $name}) CREATE (c:Entity)
+       SET c = properties(e), c.id = 'copy-' + e.id, c.observations = '["only here"]',
+         c.validFrom = e.validFrom - 1`,
+      { name }
+    );
+    await store.addObservations([{ entityName: name, contents: ['only here'] }]);
+
+    expect(await liveVersions(name)).toBe(1);
+    expect((await store.getEntity(name)).observations.toSorted()).toEqual(['only here', 'x']);
+  });
+
+  it('other clients can write while an embedding is generated', async () => {
+    const [a] = await linkedPair();
+    const name = uniqueName('slow-embedding');
+    const embedding = new Neo4jStorageProvider({
+      config: liveDatabaseConfig(),
+      connectionManager: db,
+    });
+    Object.assign(embedding, {
+      embeddingService: {
+        generateEmbedding: async () => {
+          await store.addObservations([{ entityName: a, contents: ['meanwhile'] }]);
+          return Array.from({ length: liveDatabaseConfig().vectorDimensions }, () => 0.1);
+        },
+      },
+    });
+    await embedding.createEntities([{ name, entityType: 'test', observations: ['x'] }]);
+
+    expect((await store.getEntity(a)).observations).toContain('meanwhile');
+    expect(await store.getEntityEmbedding(name)).not.toBeNull();
   });
 
   it('parallel writers to one entity lose nothing', async () => {

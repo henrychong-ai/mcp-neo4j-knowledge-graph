@@ -24,6 +24,26 @@ import { Neo4jConnectionManager } from './Neo4jConnectionManager.js';
 import { Neo4jSchemaManager } from './Neo4jSchemaManager.js';
 import { Neo4jVectorStore } from './Neo4jVectorStore.js';
 
+/** Create first versions of new entities, one row per entity. */
+const CREATE_ENTITIES_QUERY = `
+  UNWIND $entities AS entity
+  CREATE (e:Entity {
+    id: entity.id,
+    name: entity.name,
+    entityType: entity.entityType,
+    domain: entity.domain,
+    observations: entity.observations,
+    version: entity.version,
+    createdAt: entity.createdAt,
+    updatedAt: entity.updatedAt,
+    validFrom: entity.validFrom,
+    validTo: entity.validTo,
+    changedBy: entity.changedBy,
+    embedding: entity.embedding
+  })
+  RETURN e
+`;
+
 /**
  * Configuration options for Neo4j storage provider
  */
@@ -1276,7 +1296,8 @@ export class Neo4jStorageProvider implements StorageProvider {
         };
       }
 
-      if (!changed) {
+      // Several live versions are always merged into one, new content or not.
+      if (!changed && sorted.length === 1) {
         outcome.skipped.push(name);
         continue;
       }
@@ -1615,6 +1636,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               .filter((name): name is string => typeof name === 'string')
           );
           const upserts: EntityVersionInput[] = [];
+          const fresh: Record<string, unknown>[] = [];
 
           for (const entity of entities) {
             // Generate temporal and identity metadata
@@ -1659,8 +1681,7 @@ export class Neo4jStorageProvider implements StorageProvider {
             }
             existingNames.add(entity.name);
 
-            // Create entity with parameters
-            const params = {
+            fresh.push({
               id: entityId,
               name: entity.name,
               entityType: entity.entityType,
@@ -1673,37 +1694,15 @@ export class Neo4jStorageProvider implements StorageProvider {
               validTo: null,
               changedBy: entity.changedBy || null,
               embedding,
-            };
+            });
+          }
 
-            // Create entity query
-            const createQuery = `
-              CREATE (e:Entity {
-                id: $id,
-                name: $name,
-                entityType: $entityType,
-                domain: $domain,
-                observations: $observations,
-                version: $version,
-                createdAt: $createdAt,
-                updatedAt: $updatedAt,
-                validFrom: $validFrom,
-                validTo: $validTo,
-                changedBy: $changedBy,
-                embedding: $embedding
-              })
-              RETURN e
-            `;
-
-            // Execute query
-            const result = await txc.run(createQuery, params);
-
-            // Get created entity from result
-            const createdRecord = result.records[0];
-            if (createdRecord !== undefined) {
-              const node = createdRecord.get('e').properties;
-              const createdEntity = this.nodeToEntity(node);
-              createdEntities.push(createdEntity);
-              logger.info(`Created entity with embedding: ${entity.name}`);
+          if (fresh.length > 0) {
+            const result = await txc.run(CREATE_ENTITIES_QUERY, { entities: fresh });
+            for (const record of result.records) {
+              const created = this.nodeToEntity(record.get('e').properties);
+              createdEntities.push(created);
+              logger.info(`Created entity: ${created.name}`);
             }
           }
 
@@ -2339,7 +2338,11 @@ export class Neo4jStorageProvider implements StorageProvider {
           const currentRel = currentRecord.get('r').properties;
 
           // Step 2: Update the relation with temporal versioning
-          const now = Date.now();
+          // Later than the current version, even when another client's clock is ahead
+          const now = Math.max(
+            Date.now(),
+            Number(this.convertNeo4jInt(currentRel.validFrom) ?? 0) + 1
+          );
           const newVersion = (currentRel.version ? Number(currentRel.version) : 0) + 1; // Convert BigInt to Number
           const newRelationId = uuidv4();
 
@@ -3572,26 +3575,7 @@ export class Neo4jStorageProvider implements StorageProvider {
             }
 
             if (fresh.length > 0) {
-              const query = `
-              UNWIND $entities AS entity
-              CREATE (e:Entity {
-                id: entity.id,
-                name: entity.name,
-                entityType: entity.entityType,
-                domain: entity.domain,
-                observations: entity.observations,
-                version: entity.version,
-                createdAt: entity.createdAt,
-                updatedAt: entity.updatedAt,
-                validFrom: entity.validFrom,
-                validTo: entity.validTo,
-                changedBy: entity.changedBy,
-                embedding: entity.embedding
-              })
-              RETURN e
-            `;
-
-              await txc.run(query, { entities: fresh });
+              await txc.run(CREATE_ENTITIES_QUERY, { entities: fresh });
             }
 
             if (upserts.length > 0) {
