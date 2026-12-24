@@ -380,6 +380,19 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     expect(await store.getEntity(b)).not.toBeNull();
   });
 
+  it('saveGraph replaces the data and keeps the lock node', async () => {
+    const [old, fresh] = [uniqueName('old'), uniqueName('fresh')];
+    await store.createEntities([{ name: old, entityType: 'test', observations: [] }]);
+    await store.saveGraph({
+      entities: [{ name: fresh, entityType: 'test', observations: ['f'] }],
+      relations: [],
+    });
+
+    expect(await store.getEntity(old)).toBeNull();
+    expect((await store.getEntity(fresh)).observations).toEqual(['f']);
+    expect(await count('MATCH (l:GraphWriteLock) RETURN count(l)', {})).toBeGreaterThan(0);
+  });
+
   it('repair removes copied relationships and extra live versions', async () => {
     const [a, b] = await linkedPair();
     await db.executeQuery(

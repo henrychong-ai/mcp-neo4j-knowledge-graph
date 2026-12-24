@@ -620,8 +620,8 @@ export class Neo4jStorageProvider implements StorageProvider {
         const txc = await this.beginWrite(session);
 
         try {
-          // Delete all existing data
-          await txc.run('MATCH (n) DETACH DELETE n', {});
+          // Delete all existing data, but not the lock this transaction holds
+          await txc.run('MATCH (n) WHERE NOT n:GraphWriteLock DETACH DELETE n', {});
 
           // Process entities
           for (const entity of graph.entities) {

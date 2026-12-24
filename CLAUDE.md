@@ -335,6 +335,7 @@ Test files use Vitest with comprehensive mocking:
 11. Create a mock `.env` for the tests
 12. Initialize Neo4j schema (service container)
 13. Run tests
+14. Run the live-database tests (`pnpm test:integration`)
 
 **Tag-on-main Job:** a tag is not tied to a branch, so this job checks that the tagged commit is an ancestor of `origin/main` and reports `on_main`. When it is not, the run ends with a notice and nothing is published.
 
