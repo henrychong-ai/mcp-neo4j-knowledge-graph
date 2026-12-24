@@ -44,6 +44,12 @@ const CREATE_ENTITIES_QUERY = `
   RETURN e
 `;
 
+/** A Cypher regular expression that finds `text` as it is written, in any letter case. */
+function containsText(text: string): string {
+  // i: ignore case, u: in every alphabet, s: let `.` match a line break in a name.
+  return `(?ius).*${text.replaceAll(/[\\^$.*+?()[\]{}|]/g, String.raw`\$&`)}.*`;
+}
+
 /**
  * Configuration options for Neo4j storage provider
  */
@@ -744,8 +750,8 @@ export class Neo4jStorageProvider implements StorageProvider {
   }
 
   /**
-   * Search for nodes in the graph that match the query
-   * @param query The search query string
+   * Search for nodes whose name, type or observations contain the query
+   * @param query Text to find, in any letter case; never a pattern
    * @param options Optional search parameters
    */
   async searchNodes(query: string, options: SearchOptions = {}): Promise<KnowledgeGraph> {
@@ -762,7 +768,10 @@ export class Neo4jStorageProvider implements StorageProvider {
       // to undefined before they reach this method.
       const rawLimit = options.limit ?? 10;
       const parameters: Record<string, unknown> = {
-        query: `(?i).*${query}.*`, // Case-insensitive regex pattern
+        query: containsText(String(query)),
+        // Observations are stored as JSON text, where a quote, backslash or line
+        // break is escaped.
+        observationQuery: containsText(JSON.stringify(String(query)).slice(1, -1)),
         limit: neo4j.int(Math.floor(rawLimit)),
       };
 
@@ -786,7 +795,7 @@ export class Neo4jStorageProvider implements StorageProvider {
       // Build the search query
       const searchQuery = `
         MATCH (e:Entity)
-        WHERE (e.name =~ $query OR e.entityType =~ $query OR e.observations =~ $query)
+        WHERE (e.name =~ $query OR e.entityType =~ $query OR e.observations =~ $observationQuery)
         ${entityTypeFilter}
         ${domainFilter}
         AND e.validTo IS NULL
@@ -2687,8 +2696,7 @@ export class Neo4jStorageProvider implements StorageProvider {
    */
   private assertEmbeddingDimension(vector: number[]): void {
     const expected = this.config.vectorDimensions;
-    // Number.isFinite (not truthiness): parseInt of a malformed env value yields
-    // NaN, which is falsy and would otherwise silently disable the guard.
+    // A library caller can still pass NaN; settings from the environment cannot.
     if (
       typeof expected === 'number' &&
       Number.isFinite(expected) &&
@@ -2708,8 +2716,15 @@ export class Neo4jStorageProvider implements StorageProvider {
    * Store or update the embedding vector for an entity
    * @param entityName The name of the entity to update
    * @param embedding The embedding data to store
+   * @param versionId Id of the version the embedding was made from. When that
+   *   version is no longer live, nothing is saved and this throws: the version
+   *   that replaced it has other text, and no embedding until one is made for it.
    */
-  async updateEntityEmbedding(entityName: string, embedding: EntityEmbedding): Promise<void> {
+  async updateEntityEmbedding(
+    entityName: string,
+    embedding: EntityEmbedding,
+    versionId?: string
+  ): Promise<void> {
     try {
       this.assertEmbeddingDimension(embedding.vector);
 
@@ -2723,7 +2738,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       try {
         // Begin transaction
-        const txc = session.beginTransaction(this.txConfig);
+        const txc = await this.beginWrite(session);
 
         try {
           // Update the entity with the embedding + provenance metadata.
@@ -2733,20 +2748,29 @@ export class Neo4jStorageProvider implements StorageProvider {
           const updateQuery = `
             MATCH (e:Entity {name: $name})
             WHERE e.validTo IS NULL
+            WITH collect(e) AS live
+            WHERE $versionId IS NULL OR any(v IN live WHERE v.id = $versionId)
+            UNWIND live AS e
             SET e.embedding = $embedding,
                 e.embeddingModel = $model,
                 e.embeddingGeneratedAt = $generatedAt,
                 e.updatedAt = $now
-            RETURN e
+            RETURN count(e) AS saved
           `;
 
-          await txc.run(updateQuery, {
+          const result = await txc.run(updateQuery, {
             name: entityName,
+            versionId: versionId ?? null,
             embedding: embedding.vector,
             model: embedding.model,
             generatedAt: embedding.lastUpdated ?? now,
             now,
           });
+          if (this.convertNeo4jInt(result.records[0]?.get('saved')) === 0) {
+            throw new Error(
+              `Entity ${entityName} changed while its embedding was generated; embedding not saved`
+            );
+          }
 
           // Commit transaction
           await txc.commit();

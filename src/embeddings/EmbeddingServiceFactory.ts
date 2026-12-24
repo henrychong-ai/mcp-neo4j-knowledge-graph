@@ -1,3 +1,4 @@
+import { parsePositiveInt } from '../config/numberEnv.js';
 import { logger } from '../utils/logger.js';
 
 import { DefaultEmbeddingService } from './DefaultEmbeddingService.js';
@@ -133,9 +134,8 @@ export class EmbeddingServiceFactory {
       (process.env['EMBEDDING_API_BASE_URL']
         ? `${process.env['EMBEDDING_API_BASE_URL'].replace(/\/$/, '')}/embeddings`
         : undefined);
-    const dimensions = process.env['EMBEDDING_DIMENSIONS']
-      ? Number.parseInt(process.env['EMBEDDING_DIMENSIONS'], 10)
-      : undefined;
+    // The consistency check above warned about a mistyped value.
+    const dimensions = parsePositiveInt(process.env['EMBEDDING_DIMENSIONS']);
 
     logger.debug('EmbeddingServiceFactory: Creating service from environment variables', {
       mockEmbeddings: useMockEmbeddings,
@@ -240,22 +240,19 @@ export class EmbeddingServiceFactory {
   static checkDimensionConsistency(env: NodeJS.ProcessEnv = process.env): string | null {
     const rawEmbedding = env['EMBEDDING_DIMENSIONS'];
     const rawIndex = env['NEO4J_VECTOR_DIMENSIONS'];
-    const parsedEmbedding = rawEmbedding ? Number.parseInt(rawEmbedding, 10) : undefined;
-    const parsedIndex = rawIndex ? Number.parseInt(rawIndex, 10) : undefined;
+    const parsedEmbedding = parsePositiveInt(rawEmbedding);
+    const parsedIndex = parsePositiveInt(rawIndex);
 
-    // Invalid values are worse than mismatched ones: parseInt('abc') = NaN is
-    // falsy, which would silently DISABLE the write-path dimension guard.
-    if (rawEmbedding && (!Number.isFinite(parsedEmbedding) || (parsedEmbedding as number) <= 0)) {
+    if (rawEmbedding && parsedEmbedding === undefined) {
       return (
         `EMBEDDING_DIMENSIONS ('${rawEmbedding}') is not a positive integer — ` +
-        `embedding configuration is invalid; fix it to a positive integer matching the ` +
-        `embedding model's native output dimension.`
+        `using the model's default. Set it to the embedding model's native output dimension.`
       );
     }
-    if (rawIndex && (!Number.isFinite(parsedIndex) || (parsedIndex as number) <= 0)) {
+    if (rawIndex && parsedIndex === undefined) {
       return (
         `NEO4J_VECTOR_DIMENSIONS ('${rawIndex}') is not a positive integer — ` +
-        `the write-path dimension guard is DISABLED until this is fixed to a positive integer.`
+        `using the default, 1536. Embeddings of any other size are refused until it is fixed.`
       );
     }
     // Numeric comparison (not raw string) so '1024' vs '01024' compare equal.

@@ -2,6 +2,8 @@ import { StorageProviderFactory } from '../storage/StorageProviderFactory.js';
 import type { VectorStoreFactoryOptions } from '../storage/VectorStoreFactory.js';
 import { logger } from '../utils/logger.js';
 
+import { positiveIntEnv } from './numberEnv.js';
+
 /**
  * Determines the storage type based on the environment variable
  * @param _envType Storage type from environment variable (unused)
@@ -55,9 +57,7 @@ export function createStorageConfig(storageType: string | undefined): StorageCon
       neo4jPassword: process.env['NEO4J_PASSWORD'] || 'memento_password',
       neo4jDatabase: process.env['NEO4J_DATABASE'] || 'neo4j',
       neo4jVectorIndexName: process.env['NEO4J_VECTOR_INDEX'] || 'entity_embeddings',
-      neo4jVectorDimensions: process.env['NEO4J_VECTOR_DIMENSIONS']
-        ? Number.parseInt(process.env['NEO4J_VECTOR_DIMENSIONS'], 10)
-        : 1536,
+      neo4jVectorDimensions: positiveIntEnv('NEO4J_VECTOR_DIMENSIONS', 1536),
       neo4jSimilarityFunction:
         (process.env['NEO4J_SIMILARITY_FUNCTION'] as 'cosine' | 'euclidean') || 'cosine',
     },

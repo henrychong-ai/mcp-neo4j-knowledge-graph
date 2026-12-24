@@ -4,6 +4,8 @@ Autosequence run, branch `develop`, 2026-06-26. The HIGH/concurring findings wer
 
 ## Deferred (not applied this run)
 
+**Update, 2026-12-24:** item 1 is open in `TODO.md`. Items 2 and 3 are closed without a change; the reasons are in `TODO.md`.
+
 1. **[MEDIUM] `create_entities_batch` write-warning does an avoidable `openNodes` round-trip.** (code-review)
    With `ENTITY_SIZE_WARN_ON_WRITE=true` (default), every batch write re-hydrates the touched entities via `openNodes` purely to size them — added latency on the write hot path. For `create_entities_batch` the observation content is already in `args.entities[].observations`, so it could be sized in-process via `estimateEntitySize` with no DB call; only `add`/`update` genuinely need the post-write re-read. Deferred: it's an optimization that adds a divergent code path (and `args` may differ from stored after transforms), not a correctness defect. Bounded to touched entities and fully fail-open today.
 

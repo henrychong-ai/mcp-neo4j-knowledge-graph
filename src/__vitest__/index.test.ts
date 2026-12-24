@@ -102,6 +102,30 @@ describe('Memory Server Index Module', () => {
   });
 });
 
+describe('Embedding settings', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.doUnmock('../embeddings/EmbeddingJobManager.js');
+  });
+
+  test('mistyped rate limit and claim age fall back to the defaults, never NaN', async () => {
+    const EmbeddingJobManager = vi.fn();
+    vi.doMock('../embeddings/EmbeddingJobManager.js', () => ({ EmbeddingJobManager }));
+    const { initializeStorageProvider } = await import('../config/storage.js');
+    (initializeStorageProvider as any).mockReturnValue({ getConnectionManager: () => ({}) });
+    vi.stubEnv('MOCK_EMBEDDINGS', 'true');
+    vi.stubEnv('EMBEDDING_RATE_LIMIT_TOKENS', 'twenty');
+    vi.stubEnv('EMBEDDING_RATE_LIMIT_INTERVAL', 'x60000');
+    vi.stubEnv('EMBEDDING_STALE_CLAIM_MS', 'five minutes');
+
+    await import('../index.js');
+
+    const args = EmbeddingJobManager.mock.calls[0];
+    expect(args[2]).toEqual({ tokensPerInterval: 20, interval: 60_000 });
+    expect(args[6]).toBe(300_000);
+  });
+});
+
 describe('Memory Server Main Function', () => {
   test('main function connects the server with stdio transport', async () => {
     // Get access to the mocked functions

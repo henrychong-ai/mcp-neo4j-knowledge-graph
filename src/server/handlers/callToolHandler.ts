@@ -302,10 +302,15 @@ export async function handleCallToolRequest(
           lastUpdated: Date.now(),
         };
 
-        // Store the embedding with both name and ID for redundancy
-        await knowledgeGraphManager.storageProvider.storeEntityVector(entity.name, embedding);
-
+        // Store the embedding with both name and ID for redundancy. The ID also
+        // refuses it if another client changed the entity in the meantime.
         const entityId = (entity as Record<string, unknown>)['id'];
+        await knowledgeGraphManager.storageProvider.storeEntityVector(
+          entity.name,
+          embedding,
+          entityId
+        );
+
         if (entityId && typeof entityId === 'string') {
           try {
             await knowledgeGraphManager.storageProvider.storeEntityVector(entityId, embedding);

@@ -3,6 +3,7 @@ import https from 'node:https';
 
 import { type AxiosInstance, create as createAxiosInstance } from 'axios';
 
+import { positiveIntEnv } from '../config/numberEnv.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -30,13 +31,6 @@ export interface RerankConfig {
 /** Response shape of the Cloudflare native rerank endpoint (`.../ai/run/<model>`). */
 interface RerankResponse {
   result?: { response?: { id: number; score: number }[] };
-}
-
-function intEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 /**
@@ -119,10 +113,10 @@ export class RerankerService {
       endpoint,
       model,
       apiKey,
-      topN: intEnv('RERANK_TOP_N', 20),
-      topK: intEnv('RERANK_TOP_K', 5),
-      maxPassageChars: intEnv('RERANK_MAX_PASSAGE_CHARS', 2000),
-      timeoutMs: intEnv('RERANK_TIMEOUT_MS', 5000),
+      topN: positiveIntEnv('RERANK_TOP_N', 20),
+      topK: positiveIntEnv('RERANK_TOP_K', 5),
+      maxPassageChars: positiveIntEnv('RERANK_MAX_PASSAGE_CHARS', 2000),
+      timeoutMs: positiveIntEnv('RERANK_TIMEOUT_MS', 5000),
     });
   }
 

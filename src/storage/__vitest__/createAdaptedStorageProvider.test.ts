@@ -27,7 +27,7 @@ describe('createAdaptedStorageProvider', () => {
     async getEntity(name: string) {
       return { name, source: 'from-getEntity' };
     }
-    async updateEntityEmbedding(_name: string, _embedding: unknown) {
+    async updateEntityEmbedding(_name: string, _embedding: unknown, _versionId?: string) {
       return undefined;
     }
   }
@@ -79,18 +79,15 @@ describe('createAdaptedStorageProvider', () => {
     const updateSpy = vi.spyOn(provider, 'updateEntityEmbedding');
     const adapter = createAdaptedStorageProvider(provider as unknown as StorageProvider);
 
-    await adapter.storeEntityVector('e1', {
+    const embedding = {
       vector: [0.1, 0.2, 0.3],
       model: 'text-embedding-3-small',
       lastUpdated: 12345,
-    });
+    };
+    await adapter.storeEntityVector('e1', embedding, 'version-1');
 
     expect(updateSpy).toHaveBeenCalledTimes(1);
-    expect(updateSpy).toHaveBeenCalledWith('e1', {
-      vector: [0.1, 0.2, 0.3],
-      model: 'text-embedding-3-small',
-      lastUpdated: 12345,
-    });
+    expect(updateSpy).toHaveBeenCalledWith('e1', embedding, 'version-1');
   });
 
   it('does NOT expose a `.db` field — queue persistence moved to JobStore in v2.4.0', () => {

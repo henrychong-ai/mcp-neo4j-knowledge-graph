@@ -1,6 +1,7 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { schedule as scheduleCron } from 'node-cron';
 
+import { positiveIntEnv } from './config/numberEnv.js';
 import { initializeStorageProvider } from './config/storage.js';
 import { EmbeddingJobManager } from './embeddings/EmbeddingJobManager.js';
 import { EmbeddingServiceFactory } from './embeddings/EmbeddingServiceFactory.js';
@@ -25,9 +26,7 @@ const storageProvider = initializeStorageProvider();
 // See README "Embedding Pipeline Topology" for what these env flags do.
 const writeEmbeddingsLocally = process.env['WRITE_EMBEDDINGS_LOCALLY'] !== 'false';
 const embeddingBackfillCron = process.env['EMBEDDING_BACKFILL_CRON'] ?? '0 19 * * *';
-const staleClaimMs = process.env['EMBEDDING_STALE_CLAIM_MS']
-  ? Number.parseInt(process.env['EMBEDDING_STALE_CLAIM_MS'], 10)
-  : 5 * 60 * 1000;
+const staleClaimMs = positiveIntEnv('EMBEDDING_STALE_CLAIM_MS', 5 * 60 * 1000);
 
 // Initialize Prometheus metrics (will be initialized in production environment only)
 let prometheusMetrics: PrometheusMetrics | null = null;
@@ -66,12 +65,8 @@ if (!EmbeddingServiceFactory.hasEmbeddingProvider()) {
 
     // Configure rate limiting options - stricter limits to prevent OpenAI API abuse
     const rateLimiterOptions = {
-      tokensPerInterval: process.env['EMBEDDING_RATE_LIMIT_TOKENS']
-        ? Number.parseInt(process.env['EMBEDDING_RATE_LIMIT_TOKENS'], 10)
-        : 20, // Default: 20 requests per minute
-      interval: process.env['EMBEDDING_RATE_LIMIT_INTERVAL']
-        ? Number.parseInt(process.env['EMBEDDING_RATE_LIMIT_INTERVAL'], 10)
-        : 60 * 1000, // Default: 1 minute
+      tokensPerInterval: positiveIntEnv('EMBEDDING_RATE_LIMIT_TOKENS', 20), // requests per interval
+      interval: positiveIntEnv('EMBEDDING_RATE_LIMIT_INTERVAL', 60 * 1000), // 1 minute
     };
 
     logger.info('Initializing EmbeddingJobManager', {
@@ -154,7 +149,8 @@ if (
   knowledgeGraphManagerAny.storageProvider.storeEntityVector = async (
     name: string,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    embedding: any
+    embedding: any,
+    versionId?: string
   ) => {
     logger.debug(`Neo4j knowledgeGraphManager adapter: storeEntityVector called for ${name}`, {
       embeddingType: typeof embedding,
@@ -176,7 +172,8 @@ if (
         );
         return await knowledgeGraphManagerAny.storageProvider.updateEntityEmbedding(
           name,
-          formattedEmbedding
+          formattedEmbedding,
+          versionId
         );
       } catch (error) {
         logger.error(

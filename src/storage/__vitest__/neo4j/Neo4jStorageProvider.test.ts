@@ -782,8 +782,9 @@ describe('Neo4jStorageProvider', () => {
 
       await storageProvider.updateEntityEmbedding('test-entity', embedding);
 
-      expect(runSpy).toHaveBeenCalledTimes(1);
-      const [cypher, params] = runSpy.mock.calls[0] as [string, Record<string, unknown>];
+      // The write lock, then the write
+      expect(runSpy).toHaveBeenCalledTimes(2);
+      const [cypher, params] = runSpy.mock.calls[1] as [string, Record<string, unknown>];
       expect(cypher).toContain('e.embeddingModel = $model');
       expect(cypher).toContain('e.embeddingGeneratedAt = $generatedAt');
       expect(params.model).toBe('text-embedding-3-small');
@@ -816,7 +817,7 @@ describe('Neo4jStorageProvider', () => {
       await storageProvider.updateEntityEmbedding('test-entity', embedding);
       const after = Date.now();
 
-      const [, params] = runSpy.mock.calls[0] as [string, Record<string, unknown>];
+      const [, params] = runSpy.mock.calls[1] as [string, Record<string, unknown>];
       expect(params.generatedAt).toBeGreaterThanOrEqual(before);
       expect(params.generatedAt).toBeLessThanOrEqual(after);
     });

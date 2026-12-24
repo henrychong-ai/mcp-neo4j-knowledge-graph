@@ -35,8 +35,6 @@ import dotenv from 'dotenv';
 
 import { Neo4jConnectionManager } from '../storage/neo4j/Neo4jConnectionManager.js';
 
-dotenv.config();
-
 /** Minimal query result surface the repair needs (mockable in tests). */
 export interface RepairQueryResult {
   records: { get(key: string): unknown }[];
@@ -554,6 +552,9 @@ function printReport(report: RepairReport): void {
  */
 export async function main(): Promise<number> {
   const options = parseArgs(process.argv.slice(2));
+  // Here, not at the top of the file: tests import this module and must not
+  // pick up a developer's connection settings and API keys.
+  dotenv.config();
 
   const connectionManager = new Neo4jConnectionManager({
     uri: process.env['NEO4J_URI'] || 'bolt://localhost:7687',

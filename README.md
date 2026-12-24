@@ -64,7 +64,7 @@ pnpm add -g @henrychong-ai/mcp-neo4j-knowledge-graph
 pnpm add @henrychong-ai/mcp-neo4j-knowledge-graph
 ```
 
-> **Note**: This package is maintained in a private GitHub repository but published publicly to npm. The compiled code, documentation, and full functionality are available through npm installation.
+> **Note**: The source is in the public [GitHub repository](https://github.com/henrychong-ai/mcp-neo4j-knowledge-graph). The npm package holds the compiled code.
 
 ---
 
@@ -632,9 +632,9 @@ The following tools are available to LLM client hosts through the Model Context 
   - No input required
 
 - **search_nodes**
-  - Search for nodes based on query
+  - Search for nodes whose name, type or observations contain the query
   - Input:
-    - `query` (string): Search query
+    - `query` (string): Plain text to find, in any letter case. It is not a pattern: `.`, `*`, `|` and brackets stand for themselves (v2.12.1+)
     - `domain` (string, optional): Filter by user-defined domain. Omit to search all domains
 
 - **open_nodes**
@@ -807,6 +807,7 @@ The embedding pipeline is designed to fail **loudly into a safe state**, never s
 | Condition | Behaviour |
 |---|---|
 | No provider configured (no `EMBEDDING_API_KEY`/`OPENAI_API_KEY`) | Server runs in **keyword-only mode**: BM25/keyword search works, `semantic_search` falls back, nothing is ever embedded. Random/mock vectors are never generated implicitly. |
+| Entity changes while its embedding is being generated (v2.12.1+) | The embedding is **not saved**, because it describes the old text. The job runs again with the new text, up to three attempts in all; after that the backfill cron picks the entity up. |
 | Embedding API call fails on entity write | Entity is persisted with `embedding = NULL`; the backfill cron retries later. Writes never block on the embedding provider. |
 | Reranker errors (timeout, bad response, quota) | **Fail-open**: `semantic_search` returns the hybrid-ordered recall sliced to the return count (v2.7.0+; previously the full widened recall, unordered). Reranking is strictly additive. |
 | Vector length ≠ `NEO4J_VECTOR_DIMENSIONS` (v2.6.0+) | Write is **rejected with a loud error** — a mismatched vector can never be indexed, so persisting it would silently corrupt search. The startup log also warns if `EMBEDDING_DIMENSIONS` ≠ `NEO4J_VECTOR_DIMENSIONS`. |
@@ -953,6 +954,13 @@ ENTITY_SIZE_CRITICAL_RATIO=1.0       # Fraction of the cap at/above which an ent
 ENTITY_SIZE_WARN_ON_WRITE=true       # When true, write tools (create/add/update batch) append a non-fatal
                                      # warnings[] field naming any touched entity that crosses WARN/CRITICAL.
 ENTITY_SIZE_SCAN_LIMIT=50            # Default number of largest entities scanned/ranked per pass.
+
+# Embedding rate limit: at most this many requests per interval, in milliseconds.
+EMBEDDING_RATE_LIMIT_TOKENS=20
+EMBEDDING_RATE_LIMIT_INTERVAL=60000
+
+# A number setting that is mistyped, zero or negative is ignored: the server logs a
+# warning that names it and uses the default (v2.12.1+).
 
 # Temporal Versioning Safety (v2.9.0+) — see "Versioning safety & graph repair".
 NEO4J_TX_TIMEOUT_MS=60000            # Transaction timeout (ms) applied to EVERY transaction and

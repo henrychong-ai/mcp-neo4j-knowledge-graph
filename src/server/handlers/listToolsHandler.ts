@@ -328,7 +328,7 @@ export async function handleListToolsRequest(): Promise<{ tools: Record<string, 
           query: {
             type: 'string',
             description:
-              'The search query to match against entity names, types, and observation content',
+              'Plain text to find in entity names, types, and observation content, in any letter case (not a pattern)',
           },
           domain: {
             type: 'string',

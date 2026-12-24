@@ -50,7 +50,7 @@ export function createAdaptedStorageProvider(storageProvider: StorageProvider): 
     },
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    storeEntityVector: async (name: string, embedding: any) => {
+    storeEntityVector: async (name: string, embedding: any, versionId?: string) => {
       logger.debug(`Neo4j adapter: storeEntityVector called for ${name}`, {
         embeddingType: typeof embedding,
         vectorLength: embedding?.vector?.length || 'no vector',
@@ -67,7 +67,11 @@ export function createAdaptedStorageProvider(storageProvider: StorageProvider): 
       if (typeof (storageProvider as any).updateEntityEmbedding === 'function') {
         try {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          return await (storageProvider as any).updateEntityEmbedding(name, formattedEmbedding);
+          return await (storageProvider as any).updateEntityEmbedding(
+            name,
+            formattedEmbedding,
+            versionId
+          );
         } catch (error) {
           logger.error(`Neo4j adapter: Error in storeEntityVector for ${name}`, error);
           throw error;

@@ -10,6 +10,7 @@
  * All values are advisory: the estimate is a conservative chars-per-token
  * heuristic (see EntitySizeService), not a reproduction of the harness tokenizer.
  */
+import { positiveIntEnv, positiveNumberEnv } from './numberEnv.js';
 
 /**
  * Resolved entity-size configuration (frozen).
@@ -44,24 +45,6 @@ const DEFAULTS: EntitySizeConfig = {
   scanLimit: 50,
 };
 
-function intEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (raw === undefined || raw === '') {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-function floatEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (raw === undefined || raw === '') {
-    return fallback;
-  }
-  const parsed = Number.parseFloat(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
 function boolEnv(name: string, fallback: boolean): boolean {
   const raw = process.env[name];
   if (raw === undefined || raw === '') {
@@ -79,13 +62,17 @@ function boolEnv(name: string, fallback: boolean): boolean {
  * @returns A frozen, validated EntitySizeConfig
  */
 export function getEntitySizeConfig(overrides?: EntitySizeConfigOverrides): EntitySizeConfig {
-  const maxTokens = overrides?.maxTokens ?? intEnv('MAX_MCP_OUTPUT_TOKENS', DEFAULTS.maxTokens);
-  let warnRatio = overrides?.warnRatio ?? floatEnv('ENTITY_SIZE_WARN_RATIO', DEFAULTS.warnRatio);
+  const maxTokens =
+    overrides?.maxTokens ?? positiveIntEnv('MAX_MCP_OUTPUT_TOKENS', DEFAULTS.maxTokens);
+  let warnRatio =
+    overrides?.warnRatio ?? positiveNumberEnv('ENTITY_SIZE_WARN_RATIO', DEFAULTS.warnRatio);
   let criticalRatio =
-    overrides?.criticalRatio ?? floatEnv('ENTITY_SIZE_CRITICAL_RATIO', DEFAULTS.criticalRatio);
+    overrides?.criticalRatio ??
+    positiveNumberEnv('ENTITY_SIZE_CRITICAL_RATIO', DEFAULTS.criticalRatio);
   const warnOnWrite =
     overrides?.warnOnWrite ?? boolEnv('ENTITY_SIZE_WARN_ON_WRITE', DEFAULTS.warnOnWrite);
-  const scanLimit = overrides?.scanLimit ?? intEnv('ENTITY_SIZE_SCAN_LIMIT', DEFAULTS.scanLimit);
+  const scanLimit =
+    overrides?.scanLimit ?? positiveIntEnv('ENTITY_SIZE_SCAN_LIMIT', DEFAULTS.scanLimit);
 
   // Clamp ratios into a sane range and keep critical >= warn.
   warnRatio = Math.min(Math.max(warnRatio, 0.01), 2);

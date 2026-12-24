@@ -197,9 +197,15 @@ export interface StorageProvider {
    * Store or update the embedding vector for an entity
    * @param entityName The name of the entity to update
    * @param embedding The embedding data to store
+   * @param versionId Id of the version the embedding was made from; the update is
+   *   rejected when that version is no longer the live one
    * @returns Promise that resolves when the update is complete
    */
-  updateEntityEmbedding?(entityName: string, embedding: EntityEmbedding): Promise<void>;
+  updateEntityEmbedding?(
+    entityName: string,
+    embedding: EntityEmbedding,
+    versionId?: string
+  ): Promise<void>;
 
   /**
    * Find entities similar to a query vector

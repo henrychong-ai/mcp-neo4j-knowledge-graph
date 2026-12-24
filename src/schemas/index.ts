@@ -138,8 +138,8 @@ function whenTruthy(schema: z.ZodType) {
 }
 
 /**
- * Advertised as a string, but the handler coerces it with `String(...)` (or
- * interpolates it into a pattern), so a number is accepted as well.
+ * Advertised as a string, but the code that reads it coerces it with
+ * `String(...)`, so a number is accepted as well.
  */
 const stringOrNumber = z.union([z.string(), z.number()], {
   error: 'Invalid input: expected string',
@@ -414,8 +414,8 @@ export type AddObservationsBatchInput = z.infer<typeof AddObservationsBatchInput
 // =============================================================================
 
 /**
- * Schema for `search_nodes` tool input. `query` is interpolated into a regex
- * pattern, so a number works as well as a string. `domain` is used only when
+ * Schema for `search_nodes` tool input. `query` is turned into
+ * text, so a number works as well as a string. `domain` is used only when
  * truthy.
  */
 export const SearchNodesInputSchema = z.looseObject({

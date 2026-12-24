@@ -53,8 +53,14 @@ interface Logger {
  * Persistence of the queue itself is delegated to `JobStore`.
  */
 interface EmbeddingStorageProvider extends StorageProvider {
-  getEntity(entityName: string): Promise<Entity | null>;
-  storeEntityVector(entityName: string, embedding: EntityEmbedding): Promise<void>;
+  /** `id` names the version that was read. */
+  getEntity(entityName: string): Promise<(Entity & { id?: string }) | null>;
+  /** Must reject when `versionId` is given and is no longer the live version. */
+  storeEntityVector(
+    entityName: string,
+    embedding: EntityEmbedding,
+    versionId?: string
+  ): Promise<void>;
   /**
    * Optional: efficient predicate-based lookup for entities lacking an embedding.
    * When present, `scheduleIncrementalRegeneration` prefers it over the
@@ -223,11 +229,15 @@ export class EmbeddingJobManager {
         const embedding = await this._getCachedEmbeddingOrGenerate(text);
         const modelInfo = this.embeddingService.getModelInfo();
 
-        await this.storageProvider.storeEntityVector(job.entityName, {
-          vector: embedding,
-          model: modelInfo.name,
-          lastUpdated: Date.now(),
-        });
+        // Rejected when another client changed the entity meanwhile. The job then
+        // retries with the new text; that client may not queue one of its own
+        // (WRITE_EMBEDDINGS_LOCALLY=false). After the last attempt the new version
+        // still has no embedding, so the backfill finds it.
+        await this.storageProvider.storeEntityVector(
+          job.entityName,
+          { vector: embedding, model: modelInfo.name, lastUpdated: Date.now() },
+          entity.id
+        );
 
         await this.jobStore.complete(job.id);
 

@@ -37,6 +37,16 @@ function makeSession(affectedPerStep = 0) {
 }
 
 describe('repair-relationships CLI', () => {
+  it('does not read .env when it is only imported', async () => {
+    const config = vi.fn();
+    vi.doMock('dotenv', () => ({ default: { config } }));
+    vi.resetModules();
+    await import('../repair-relationships');
+    vi.doUnmock('dotenv');
+
+    expect(config).not.toHaveBeenCalled();
+  });
+
   describe('parseArgs', () => {
     it('defaults to a dry run', () => {
       expect(parseArgs([])).toEqual({ apply: false, batchSize: 5000, json: false });

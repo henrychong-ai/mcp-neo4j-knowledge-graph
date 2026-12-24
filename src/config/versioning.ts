@@ -15,6 +15,7 @@
  *   `db.memory.transaction.max` and every write on the database fails. The
  *   guard refuses the write and names the repair command instead.
  */
+import { positiveIntEnv } from './numberEnv.js';
 
 /**
  * Resolved versioning configuration (frozen).
@@ -41,15 +42,6 @@ export const DEFAULT_MAX_LIVE_RELATIONSHIPS = 5000;
  */
 export const REPAIR_COMMAND_HINT =
   'run `pnpm kg:repair` (dry run) then `pnpm kg:repair -- --apply` to collapse duplicate relationships';
-
-function positiveIntEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (raw === undefined || raw === '') {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
 
 /**
  * Resolve the versioning configuration from environment variables.

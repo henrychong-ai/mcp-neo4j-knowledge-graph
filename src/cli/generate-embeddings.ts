@@ -13,6 +13,7 @@
 
 import dotenv from 'dotenv';
 
+import { positiveIntEnv } from '../config/numberEnv.js';
 import { EmbeddingServiceFactory } from '../embeddings/EmbeddingServiceFactory.js';
 import { Neo4jStorageProvider } from '../storage/neo4j/Neo4jStorageProvider.js';
 // Logger available if needed: import { logger } from '../utils/logger.js';
@@ -187,14 +188,9 @@ async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Prom
           // Write-path dimension guard (mirrors Neo4jStorageProvider.assertEmbeddingDimension):
           // this CLI writes raw Cypher, so it must enforce the same invariant itself.
           const expectedDims = process.env['NEO4J_VECTOR_DIMENSIONS']
-            ? Number.parseInt(process.env['NEO4J_VECTOR_DIMENSIONS'], 10)
+            ? positiveIntEnv('NEO4J_VECTOR_DIMENSIONS', 1536)
             : undefined;
-          if (
-            typeof expectedDims === 'number' &&
-            Number.isFinite(expectedDims) &&
-            expectedDims > 0 &&
-            embedding.length !== expectedDims
-          ) {
+          if (expectedDims !== undefined && embedding.length !== expectedDims) {
             throw new Error(
               `Embedding dimension mismatch: got ${embedding.length}, vector index expects ` +
                 `${expectedDims} (NEO4J_VECTOR_DIMENSIONS) — refusing to write a corrupt vector.`

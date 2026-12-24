@@ -749,7 +749,12 @@ describe('callToolHandler - Force Generate Embedding', () => {
     expect(parsed.success).toBe(true);
     expect(parsed.entity).toBe('entity1');
     expect(parsed.vector_length).toBe(1536);
-    expect(mockManager.storageProvider.storeEntityVector).toHaveBeenCalled();
+    // The id of the version that was read, so that a newer one is never given it
+    expect(mockManager.storageProvider.storeEntityVector).toHaveBeenCalledWith(
+      'entity1',
+      expect.objectContaining({ vector: mockVector }),
+      'uuid-123'
+    );
   });
 });
 

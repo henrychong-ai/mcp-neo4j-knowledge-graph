@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.12.1] - 2026-12-24
+
+### Fixed
+
+- **An embedding could describe old text.** When an entity changed while the embedding service was working, the embedding of the old text was saved on the new version, and nothing corrected it. It is now saved only if the version that was read is still the live one. Otherwise the job runs again with the new text, up to three attempts in all, and after that the backfill picks the entity up. This also covers changes from clients with `WRITE_EMBEDDINGS_LOCALLY=false`. `force_generate_embedding` reports the change instead of saving.
+- **`search_nodes` treated the query as a regular expression.** An unmatched bracket was an error, and `.` or `?` matched other text. The query is now plain text, and so is the keyword fallback of `semantic_search`. Quotation marks, backslashes and line breaks in observations are found, and letter case is ignored in every alphabet, not only in English.
+- **A mistyped number setting could become `NaN`,** which stopped embedding jobs or switched off the vector-size check. Every number setting now gives a warning that names it, and its default.
+
+### Changed
+
+- A search that relied on a pattern, such as `a|b` or `.*`, now looks for those characters. This was never documented.
+- A number setting must be written in full: `5000ms`, `1e3` and `60_000` were read as 5000, 1 and 60, and now give the default. So does `0`.
+- Saving an embedding takes the write lock. Calls to the embedding service stay outside it.
+- Clients on 2.12.0 and 2.12.1 can share a database. Update every client that generates embeddings: one on 2.12.0 can still save an old embedding.
+- An embedding that was already saved with old text stays until the entity next changes, or until `force_generate_embedding` is run for it.
+
+### Removed
+
+- Five empty placeholder tests. A live test now checks that `createdAt` stays fixed while version numbers rise.
+
 ## [2.12.0] - 2026-12-24
 
 Data-safety release. Running the storage layer against a real Neo4j found faults that the mocked tests could not. No tool or option changes.

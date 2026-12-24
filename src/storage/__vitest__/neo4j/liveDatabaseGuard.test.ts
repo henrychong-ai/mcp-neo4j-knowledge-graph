@@ -30,12 +30,12 @@ describe('live-database test guard', () => {
 });
 
 describe('write lock', () => {
-  it('only beginWrite and the embedding update open a transaction themselves', () => {
+  it('only beginWrite opens a transaction itself', () => {
     const source = readFileSync(
       new URL('../../neo4j/Neo4jStorageProvider.ts', import.meta.url),
       'utf8'
     );
-    expect(source.match(/session\.beginTransaction\(this\.txConfig\)/g)).toHaveLength(2);
-    expect(source.match(/await this\.beginWrite\(session\)/g)).toHaveLength(12);
+    expect(source.match(/session\.beginTransaction\(this\.txConfig\)/g)).toHaveLength(1);
+    expect(source.match(/await this\.beginWrite\(session\)/g)).toHaveLength(13);
   });
 });

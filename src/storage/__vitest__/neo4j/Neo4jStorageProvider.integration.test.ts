@@ -11,6 +11,7 @@ import {
   uniqueName,
 } from '../../../__test-utils__/liveDatabase.js';
 import { runRepair } from '../../../cli/repair-relationships.js';
+import { KnowledgeGraphManager } from '../../../KnowledgeGraphManager.js';
 import type { Relation } from '../../../types/relation.js';
 import type { Neo4jConnectionManager } from '../../neo4j/Neo4jConnectionManager.js';
 import { Neo4jSchemaManager } from '../../neo4j/Neo4jSchemaManager.js';
@@ -208,6 +209,23 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     expect((await store.getEntity(name)).observations).toEqual(['two']);
   });
 
+  it('keeps createdAt fixed while version numbers rise', async () => {
+    const name = uniqueName('created-at');
+    await store.createEntities([{ name, entityType: 'test', observations: ['v1'] }]);
+    const { createdAt } = await store.getEntity(name);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await store.addObservations([{ entityName: name, contents: ['v2'] }]);
+    await store.addObservationsBatch([{ entityName: name, observations: ['v3'] }]);
+    await store.deleteObservations([{ entityName: name, observations: ['v1'] }]);
+    await store.updateEntitiesBatch([{ name, entityType: 'changed' }]);
+    await store.createEntities([{ name, entityType: 'test', observations: ['v6'] }]);
+
+    const history = await store.getEntityHistory(name);
+    expect(history.map(v => v.version)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(history.map(v => v.createdAt)).toEqual(Array(6).fill(createdAt));
+    expect(history.at(-1)?.validFrom).toBeGreaterThan(createdAt);
+  });
+
   it('keeps history in order when another client has a fast clock', async () => {
     const name = uniqueName('clock');
     await store.createEntities([{ name, entityType: 'test', observations: ['x'] }]);
@@ -393,6 +411,49 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     await store.createEntities([{ name, entityType: 'test', observations: [`has ${token}`] }]);
 
     expect((await store.searchNodes(token)).entities.map(e => e.name)).toEqual([name]);
+  });
+
+  it.each([
+    ['an unmatched bracket', 'f(x', 'calls f(x) twice'],
+    ['a dot', 'v1.2', 'runs v1.2 now'],
+    ['a question mark', 'why?', 'asks why? often'],
+    ['a pattern', '.*', 'the glob .* here'],
+    ['alternatives', 'a|b', 'either a|b here'],
+    ['a backslash', String.raw`C:\temp`, String.raw`in C:\temp today`],
+    ['quotation marks', 'say "hi"', 'they say "hi" back'],
+    ['a line break', 'one\ntwo', 'one\ntwo'],
+    ['another letter case', 'NEEDLE', 'a needle here'],
+    ['accented letters', 'ÉCOLE', 'une école ici'],
+    ['Cyrillic letters', 'москва', 'город МОСКВА'],
+    ['Greek letters', 'ΟΔΟΣ', 'η οδος εδώ'],
+  ])('search treats the query as plain text: %s', async (_label, query, observation) => {
+    const [match, decoy] = [uniqueName('match'), uniqueName('decoy')];
+    const domain = uniqueName('domain');
+    await store.createEntities([
+      { name: match, entityType: 'test', observations: [observation], domain },
+      { name: decoy, entityType: 'test', observations: ['v1x2 wh a b'], domain },
+    ]);
+
+    // The tool, the storage fallback without a query vector, and the manager's.
+    const manager = new KnowledgeGraphManager({ storageProvider: store });
+    for (const result of [
+      await store.searchNodes(query, { domain }),
+      await store.semanticSearch(query, { domain, useCache: false }),
+      await manager.search(query, { domain, semanticSearch: true }),
+    ]) {
+      expect(result.entities.map(e => e.name)).toEqual([match]);
+    }
+  });
+
+  it('search treats the query as plain text in names and types too', async () => {
+    const name = `${uniqueName('name')} (draft`;
+    const entityType = `${uniqueName('type')}+É`;
+    await store.createEntities([{ name, entityType, observations: [] }]);
+
+    expect((await store.searchNodes(name.toUpperCase())).entities.map(e => e.name)).toEqual([name]);
+    expect((await store.searchNodes(entityType.toLowerCase())).entities.map(e => e.name)).toEqual([
+      name,
+    ]);
   });
 
   it('finds the nearest embedding and refuses one of the wrong size', async () => {

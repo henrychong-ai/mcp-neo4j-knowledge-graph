@@ -103,6 +103,12 @@ describe('storage configuration module', () => {
       });
     });
 
+    it('uses the default when the vector size is mistyped', () => {
+      process.env.NEO4J_VECTOR_DIMENSIONS = 'abc';
+
+      expect(storageModule.createStorageConfig('neo4j').options.neo4jVectorDimensions).toBe(1536);
+    });
+
     it('should use undefined input correctly', () => {
       // Act
       const result = storageModule.createStorageConfig(undefined);

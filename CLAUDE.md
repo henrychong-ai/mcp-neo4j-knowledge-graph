@@ -65,7 +65,7 @@ This repository is public. Maintainer-only operational notes, when present, are 
 | `no-new` | 7 | off | A constructor run for its effect (it warns, throws, or calls `ensureSchema`) is the thing under test. |
 | `vitest/no-standalone-expect` | 18 | on, with `additionalTestBlockFunctions` | Two OpenAI test files alias `it` / `it.skip` as `conditionalTest` and `skipIfNoKeyOrMockEnabled`; the rule has to be told those are test blocks. |
 
-Inline disables, each with its reason: `vitest/no-disabled-tests` on five placeholder `it.skip` tests in the two `Neo4jEntityHistory*` files, and `vitest/require-to-throw-message` on one refused-connection assertion in `PrometheusMetrics.comprehensive.test.ts`. In source, `no-unused-private-class-members` (which covers TypeScript `private` members since Oxlint 1.98) on `KnowledgeGraphManager.updateEntityEmbedding`, which only a test calls. Everything else the first run reported (100 diagnostics) was fixed in the tests. Do not weaken an assertion to satisfy a lint rule.
+Inline disables, each with its reason: `vitest/require-to-throw-message` on one refused-connection assertion in `PrometheusMetrics.comprehensive.test.ts`. In source, `no-unused-private-class-members` (which covers TypeScript `private` members since Oxlint 1.98) on `KnowledgeGraphManager.updateEntityEmbedding`, which only a test calls. Everything else the first run reported (100 diagnostics) was fixed in the tests. Do not weaken an assertion to satisfy a lint rule.
 
 ### TypeScript and tsconfig
 
@@ -97,7 +97,7 @@ See **[README.md](README.md)** for complete setup instructions covering installa
 ```bash
 pnpm run build              # TypeScript compilation + executable permissions
 pnpm run dev               # Watch mode for development
-pnpm run prepare           # Pre-publish build (runs automatically)
+pnpm run prepare           # Installs the Husky git hooks (runs after pnpm install); does not build
 ```
 
 ### Testing
@@ -348,6 +348,10 @@ Test files use Vitest with comprehensive mocking:
 - **Dist-tag**: `npm publish --access public --provenance`; a version containing `-` is published with `--tag next`
 
 ## Version History & Recent Bugfixes
+
+### v2.12.1 (2026-12-24) - Stale Embeddings, Plain-Text Search, Number Settings
+
+An embedding is no longer saved on a version newer than the text it was made from. `search_nodes` and the keyword fallback treat the query as plain text. A mistyped number setting gives a warning and the default. Full detail in CHANGELOG.md.
 
 ### v2.11.0 (2026-10-21) - Dependency Majors, prom-client Rename
 
@@ -692,6 +696,7 @@ services:
 
 - **Dimension guard**: `Neo4jStorageProvider.assertEmbeddingDimension` rejects any vector whose length != `config.vectorDimensions` — on `updateEntityEmbedding` (throws, job fails loudly) and `createEntities` (entity persists with NULL embedding). Wrong-dimension vectors are NEVER written.
 - **Production mock-guard**: `EmbeddingServiceFactory.hasEmbeddingProvider(env)` rejects `MOCK_EMBEDDINGS` under `NODE_ENV=production`; `shouldWriteEmbeddings(service, env)` refuses a `DefaultEmbeddingService` (mock OR silent fallback) in production — index.ts then runs keyword-only. Random vectors never drive a production store.
+- **Number settings**: read every one with `src/config/numberEnv.ts`, never `parseInt`. A mistyped value gives a warning and the default.
 - **Startup consistency check**: `checkDimensionConsistency(env)` warns at boot when `EMBEDDING_DIMENSIONS` != `NEO4J_VECTOR_DIMENSIONS`.
 - **Version source of truth**: `setup.ts getPackageVersion()` reads package.json via `createRequire` — never hardcode the MCP serverInfo version.
 
@@ -699,7 +704,8 @@ services:
 
 **One helper owns versioning: `Neo4jStorageProvider.versionEntities(txc, inputs)`.** Every path that supersedes an existing entity version routes through it — `addObservations`, `addObservationsBatch`, `deleteObservations`, `updateEntitiesBatch`, and the upsert case of `createEntities`/`createEntitiesBatch`. Never hand-roll the close-old / create-new / recreate-relationships sequence again; four divergent copies of it caused two production data-corruption incidents.
 
-- **Every write transaction in the provider starts with `beginWrite(session)` (v2.12.0), never `session.beginTransaction()`.** It takes the graph-wide write lock before anything is read. Without it, concurrent writers each create a live version and observations are lost. All other writers wait for it, so send one query per list and keep network calls, such as embeddings, outside the transaction. Not locked: `updateEntityEmbedding` (one statement; an embedding can land on a version that is being closed, and the backfill restores it), the job store, the vector store and the CLI commands. Run `kg:repair -- --apply` with no other writer active. It keeps only the newest live version's observations, whereas `versionEntities` merges them, so write to a multi-live name before repairing it.
+- **Every write transaction in the provider starts with `beginWrite(session)` (v2.12.0), never `session.beginTransaction()`.** It takes the graph-wide write lock before anything is read. Without it, concurrent writers each create a live version and observations are lost. All other writers wait for it, so send one query per list and keep network calls, such as embeddings, outside the transaction. Not locked: the job store, the vector store and the CLI commands. Run `kg:repair -- --apply` with no other writer active. It keeps only the newest live version's observations, whereas `versionEntities` merges them, so write to a multi-live name before repairing it.
+- **An embedding is saved only while the version it was made from is live (v2.12.1).** `updateEntityEmbedding` takes the id of the version that was read and throws when another has replaced it. The new version has no embedding, so the job retries (three attempts in all) and then the backfill finds it. The backfill looks only for a missing embedding, never a wrong one: pass the id whenever text is read, embedded and saved. `embeddings:generate` does not yet (`TODO.md`).
 - **Several live versions of one name close at different milliseconds,** because `(name, validTo)` is unique.
 - **Match entities with `validTo IS NULL` when creating a relationship,** or it is attached to every past version.
 - **Copy relationships with `MERGE (newE)-[r:RELATES_TO {id: rel.id}]->(to) ON CREATE SET r += $props`, never `CREATE`.** A batch holding BOTH ends of a relationship copies it twice (outgoing for one entity, incoming for the other); `CREATE` doubled the count on every joint batch, reaching 39,382 physical edges for 15 logical ones and exhausting `db.memory.transaction.max` (512 MiB).
@@ -711,7 +717,7 @@ services:
   - **Domain:** omitted (or `undefined`) keeps the stored domain. An explicit `null` or `''` clears it; a non-empty string sets it. The batch path normalises `domain` to null on its rows for the fresh `CREATE`, so "was it supplied" is recorded from the raw input (`domainSuppliedRows`) — never infer it from the normalised row.
   - **entityType** is a required input and is always written.
   - Through v2.10.0 such a call wrote `[]` over the stored observations and reset the domain to null. A NEW name is unaffected: no observations is stored as `[]`, no domain as null.
-- **Observations are stored as a JSON string, never a Neo4j list.** `searchNodes` uses `e.observations =~ $query`, which silently matches nothing against a list.
+- **Observations are stored as a JSON string, never a Neo4j list.** `searchNodes` matches `e.observations` with `=~`, which silently matches nothing against a list. The query is plain text: it is JSON-escaped for observations, then escaped for the regular expression (`containsText`).
 - **Every `beginTransaction()` takes `this.txConfig`** (`NEO4J_TX_TIMEOUT_MS`, default 60 s). An untimed transaction holds write locks until the server kills it, and the production server had no `db.transaction.timeout`.
 
 ### Reranker & Ordering (v2.7.0)
