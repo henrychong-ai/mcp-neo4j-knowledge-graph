@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.4] - 2026-12-24
+
+Dependency release. No tool, option or environment-variable change.
+
+### Security
+
+- Raise the `hono` override floor to 4.13.26 for [GHSA-fchq-xxfc-3c5m](https://github.com/advisories/GHSA-fchq-xxfc-3c5m). The lockfile resolves 4.13.28. This server uses the stdio transport and does not load Hono.
+- Raise the `qs`, `fast-uri`, `ip-address` and `cross-spawn` override floors to the first patched version of each. The lockfile already resolved patched releases.
+
+### Changed
+
+- Update the MCP SDK to 1.32.3, Axios to 1.23.0 and lru-cache to 11.6.6. A request that times out while its response body downloads now fails with Axios code `ECONNABORTED`.
+- Development only: update Vite from 7.3.8 to 8.4.5, Biome to 2.6.12, lint-staged to 17.7.1, Oxlint to 1.99.0 and tsx to 4.23.16.
+
+### Removed
+
+- The `rollup` override, because Vite 8 no longer uses Rollup, and the `postcss`, `nanoid`, `follow-redirects` and `form-data` overrides, because the packages that use them now require patched versions.
+- The unused private method `KnowledgeGraphManager.saveGraph`.
+
 ## [2.11.3] - 2026-12-12
 
 ### Changed
