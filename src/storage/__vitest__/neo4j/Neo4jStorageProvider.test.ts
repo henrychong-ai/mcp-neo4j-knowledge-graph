@@ -1002,29 +1002,44 @@ describe('Neo4jStorageProvider', () => {
       expect(second.entities.map(e => e.name)).toEqual(['c', 'a', 'b']);
     });
 
-    it('returns entities in rank order on the findSimilarEntities fallback path', async () => {
-      // Direct vector search fails -> semanticSearch falls back to findSimilarEntities
+    it('searches by text when the vector index query fails, and does not cache that', async () => {
       vi.spyOn(storageProvider.getConnectionManager(), 'getSession').mockResolvedValue({
-        run: vi.fn().mockRejectedValue(new Error('direct vector search unavailable')),
+        run: vi.fn().mockRejectedValue(new Error('no such vector index')),
         close: vi.fn().mockResolvedValue(undefined),
       } as never);
-      vi.spyOn(storageProvider, 'findSimilarEntities').mockResolvedValue([
-        { ...makeEntity('z'), score: 0.95 },
-        { ...makeEntity('x'), score: 0.9 },
-        { ...makeEntity('y'), score: 0.85 },
-      ]);
-      const openNodesSpy = vi.spyOn(storageProvider, 'openNodes').mockResolvedValue({
-        entities: [makeEntity('x'), makeEntity('y'), makeEntity('z')],
-        relations: [],
-      });
+      const searchNodes = vi
+        .spyOn(storageProvider, 'searchNodes')
+        .mockResolvedValue({ entities: [makeEntity('by-text')], relations: [] });
+      const options = {
+        queryVector: [0.1, 0.2, 0.3],
+        limit: 4,
+        domain: 'work',
+        entityTypes: ['note'],
+      };
 
-      const result = await storageProvider.semanticSearch('fallback ordering test', {
+      const result = await storageProvider.semanticSearch('text fallback', options);
+      expect(result.entities.map(e => e.name)).toEqual(['by-text']);
+      expect(searchNodes).toHaveBeenCalledWith(
+        'text fallback',
+        expect.objectContaining({ limit: 4, domain: 'work', entityTypes: ['note'] })
+      );
+
+      // The index may be back for the next call.
+      await storageProvider.semanticSearch('text fallback', options);
+      expect(searchNodes).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not search by text when the vector search works and finds nothing', async () => {
+      mockSessionWithVectorResults([]);
+      const searchNodes = vi.spyOn(storageProvider, 'searchNodes');
+
+      const result = await storageProvider.semanticSearch('nothing similar', {
         queryVector: [0.1, 0.2, 0.3],
         useCache: false,
       });
 
-      expect(openNodesSpy).toHaveBeenCalledWith(['z', 'x', 'y']);
-      expect(result.entities.map(e => e.name)).toEqual(['z', 'x', 'y']);
+      expect(result.entities).toEqual([]);
+      expect(searchNodes).not.toHaveBeenCalled();
     });
   });
 

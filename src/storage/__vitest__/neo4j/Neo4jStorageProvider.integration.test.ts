@@ -551,6 +551,15 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     await expect(vectors.search(query.map(() => 0))).rejects.toThrow('Invalid query vector');
   });
 
+  it('semantic search finds an entity by its text when the vector query fails', async () => {
+    const [name, domain] = [uniqueName('fallback'), uniqueName('domain')];
+    await store.createEntities([{ name, entityType: 'test', observations: [], domain }]);
+
+    // The index refuses a vector of the wrong size.
+    const result = await store.semanticSearch(name, { queryVector: [1, 2, 3], domain });
+    expect(result.entities.map(e => e.name)).toEqual([name]);
+  });
+
   it('finds the nearest embedding and refuses one of the wrong size', async () => {
     const [near, far] = [uniqueName('near'), uniqueName('far')];
     const size = liveDatabaseConfig().vectorDimensions;

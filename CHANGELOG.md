@@ -13,14 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An update of an entity from before versioning, which has no `id`, stored its observations as a list. It now stores JSON text.
 - **`embeddings:generate` could save an embedding of old text.** It read every entity when the run started and saved by name. It now reads each entity just before embedding it, and saves only if that version is still the live one. An entity that changes in between is reported as failed; run the command again for it.
 - `embeddings:generate` embeds the same text as the background jobs: the name and type as well as the observations. Entities without observations are no longer skipped, and the model name is stored with the embedding.
+- `embeddings:generate` accepts `EMBEDDING_API_KEY` without `OPENAI_API_KEY`, and refuses to save random embeddings under `NODE_ENV=production`, both as the server does.
+- **A mistyped `--limit` made `embeddings:generate` embed every entity.** A mistyped number and an unknown option, `--limit=5` included, are now errors, before anything is opened. A negative `--batch-size` no longer runs forever.
 - `embeddings:generate` always checks the vector size, against 1536 when `NEO4J_VECTOR_DIMENSIONS` is not set. A vector index that it creates has the configured size.
+- **`semantic_search` returned nothing when the vector index query failed.** It now searches by text instead, with the same limit, domain and entity types, and logs why. That result is not cached. When the database itself is unreachable, it reports an error instead of an empty result.
+- `create_entities` and `create_entities_batch` embed a new entity from its name, type and observations, as the background jobs do. They used the observations alone, and on a client that queues no jobs (`WRITE_EMBEDDINGS_LOCALLY=false`) that embedding stayed.
 - **`KnowledgeGraphManager.search()` without semantic search ignored `limit` and `entityTypes`.** Library callers only: the tools never take this path.
 - **The vector store could return entities that had nothing to do with the query.** When a search failed or found nothing, `Neo4jVectorStore.search` returned entities that contained fixed words such as "test", and the newest ones, with made-up scores. It now returns an empty list when nothing matches, and throws when the search fails. `KnowledgeGraphManager.findSimilarEntities` catches the error and returns an empty list, unless the storage provider has a vector search of its own. Library callers only: the tools do not use this search.
 
 ### Changed
 
 - `create_entities_batch` no longer reads back the entities it wrote to check their size. It still reads one that was given no observations, because an existing entity then keeps its own.
-- An embedding made by an earlier `embeddings:generate` keeps its old form until the entity next changes. `embeddings:generate -- --force` replaces every one, which makes one embedding request per entity.
+- An embedding made from the observations alone, by an earlier `embeddings:generate` or `create_entities`, keeps its old form until the entity next changes. `embeddings:generate -- --force` replaces every one, which makes one embedding request per entity.
 
 ## [2.12.1] - 2026-12-24
 

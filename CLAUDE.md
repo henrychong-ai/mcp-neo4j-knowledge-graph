@@ -351,7 +351,7 @@ Test files use Vitest with comprehensive mocking:
 
 ### v2.12.2 (2026-12-24) - Embedding Command, Basic Search, Vector Store Fallback
 
-`embeddings:generate` embeds what the background jobs embed and checks the version before it saves. A basic `search()` honours `limit` and `entityTypes`. `Neo4jVectorStore.search` returns nothing or throws instead of returning unrelated entities. `create_entities_batch` sizes entities from the call. Search finds observations that are stored as a list. Full detail in CHANGELOG.md.
+`embeddings:generate` embeds what the background jobs embed and checks the version before it saves. A basic `search()` honours `limit` and `entityTypes`. `Neo4jVectorStore.search` returns nothing or throws instead of returning unrelated entities. `create_entities_batch` sizes entities from the call. Search finds observations that are stored as a list. `semantic_search` searches by text when the vector index query fails. New entities are embedded from the same text everywhere. Full detail in CHANGELOG.md.
 
 ### v2.12.1 (2026-12-24) - Stale Embeddings, Plain-Text Search, Number Settings
 
@@ -679,7 +679,7 @@ services:
 
 **Manual Maintenance:**
 
-- On-demand generation: `pnpm run embeddings:generate`
+- On-demand generation: `pnpm run embeddings:generate`. It applies the server's provider and production checks, and refuses an unknown option or a mistyped number: ignoring one could embed the whole graph
 - Test subset: `pnpm run embeddings:test` (processes 5 entities)
 - Regenerate all: `pnpm run embeddings:generate -- --force`
 - Cost per run: ~$0.02 per 1M tokens

@@ -5,6 +5,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { getVersioningConfig, REPAIR_COMMAND_HINT } from '../../config/versioning.js';
 import type { EmbeddingService } from '../../embeddings/EmbeddingService.js';
 import { EmbeddingServiceFactory } from '../../embeddings/EmbeddingServiceFactory.js';
+import { prepareEntityText } from '../../embeddings/entityText.js';
 import type { KnowledgeGraph, Entity } from '../../KnowledgeGraphManager.js';
 import { PrometheusMetrics } from '../../metrics/PrometheusMetrics.js';
 import { HybridRetriever, type HybridSearchConfig } from '../../retrieval/index.js';
@@ -1581,11 +1582,8 @@ export class Neo4jStorageProvider implements StorageProvider {
     return outcome;
   }
 
-  /** Embed a new entity's observations; null when that is not possible. */
-  private async embedNewEntity(entity: {
-    name: string;
-    observations?: unknown;
-  }): Promise<number[] | null> {
+  /** Embed a new entity, from the same text as the background jobs; null when not possible. */
+  private async embedNewEntity(entity: Entity): Promise<number[] | null> {
     if (!this.embeddingService) {
       logger.warn(
         `Neo4jStorageProvider: Skipping embedding for entity "${entity.name}" - No embedding service available`
@@ -1593,8 +1591,7 @@ export class Neo4jStorageProvider implements StorageProvider {
       return null;
     }
     try {
-      const text = Array.isArray(entity.observations) ? entity.observations.join('\n') : '';
-      const embedding = await this.embeddingService.generateEmbedding(text);
+      const embedding = await this.embeddingService.generateEmbedding(prepareEntityText(entity));
       // Wrong-dimension vectors must never be persisted: the entity is still
       // created, with no embedding, and the backfill picks it up.
       this.assertEmbeddingDimension(embedding);
@@ -1671,7 +1668,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               // Re-creating an existing entity with none (omitted or []) must
               // not wipe what is stored: the fields are left out so the new
               // version inherits the live observations, and the embedding
-              // computed above (from empty text) is not written either — it
+              // computed above (from no observations) is not written either — it
               // stays NULL for the embedding backfill to regenerate.
               //
               // The same goes for the domain: an OMITTED domain keeps the live
@@ -3335,96 +3332,15 @@ export class Neo4jStorageProvider implements StorageProvider {
           );
         }
 
-        // If we get here, the direct approach failed, fall back to original implementation
-        const results = await this.findSimilarEntities(
-          options.queryVector,
-          searchLimit * 2 // findSimilarEntities will handle neo4j.int conversion
-        );
-
-        // Filter by min similarity and entity types
-        const filteredResults = results
-          .filter(result => result.score >= minSimilarity)
-          .filter(result => {
-            if (!options.entityTypes || options.entityTypes.length === 0) {
-              return true;
-            }
-            return options.entityTypes.includes(result.entityType);
-          })
-          .slice(0, searchLimit);
-
-        diagnostics['stepsTaken'].push({
-          step: 'filterResults',
-          timestamp: Date.now(),
-          status: 'completed',
-          filteredResultsCount: filteredResults.length,
-        });
-
-        // If no results, return empty graph
-        if (filteredResults.length === 0) {
-          diagnostics['stepsTaken'].push({
-            step: 'finalResult',
-            timestamp: Date.now(),
-            status: 'empty',
-          });
-
-          diagnostics['endTime'] = Date.now();
-          diagnostics['totalTimeTaken'] = diagnostics['endTime'] - diagnostics['startTime'];
-
-          // Only include diagnostics if DEBUG is enabled
-          const result: KnowledgeGraphWithDiagnostics = { entities: [], relations: [] };
-          if (process.env['DEBUG'] === 'true') {
-            result.diagnostics = diagnostics;
-          }
-
-          return result;
-        }
-
-        // Get the entities and relations
-        const entityNames = filteredResults.map(r => r.name);
-
-        diagnostics['stepsTaken'].push({
-          step: 'openNodes',
-          timestamp: Date.now(),
-          status: 'started',
-          entityNames,
-        });
-
-        // Hydrate, then re-apply the ranked order (openNodes does not
-        // preserve it) before caching
-        const finalGraph = this.reorderEntitiesByRank(
-          await this.openNodes(entityNames),
-          entityNames
-        );
-
-        diagnostics['stepsTaken'].push({
-          step: 'openNodes',
-          timestamp: Date.now(),
-          status: 'completed',
-          entitiesCount: finalGraph.entities.length,
-          relationsCount: finalGraph.relations.length,
-        });
-
-        diagnostics['endTime'] = Date.now();
-        diagnostics['totalTimeTaken'] = diagnostics['endTime'] - diagnostics['startTime'];
-
-        // Prepare result and cache it
-        const result: KnowledgeGraphWithDiagnostics =
-          process.env['DEBUG'] === 'true' ? { ...finalGraph, diagnostics } : finalGraph;
-
-        // Cache the result if caching enabled
-        if (useCaching) {
-          this.searchCache.set(cacheKey, result);
-        }
-
-        return result;
+        logger.warn('Neo4jStorageProvider: Vector search failed; searching by text instead');
       }
 
-      // If no query vector provided, fall back to text search
+      // Reached without a query vector, or when the vector search above failed
       diagnostics['stepsTaken'].push({
         step: 'searchMethod',
         timestamp: Date.now(),
         method: 'textOnly',
-        reason: 'No query vector available',
+        reason: options.queryVector ? 'Vector search failed' : 'No query vector available',
       });
 
       const textSearchLimit = Math.floor(options.limit ?? 10);
@@ -3453,8 +3369,9 @@ export class Neo4jStorageProvider implements StorageProvider {
       const result: KnowledgeGraphWithDiagnostics =
         process.env['DEBUG'] === 'true' ? { ...textResults, diagnostics } : textResults;
 
-      // Cache the text search fallback result if caching enabled
-      if (useCaching) {
+      // Cache it if caching is enabled, but not after a failed vector search: the
+      // index may answer the next one.
+      if (useCaching && !options.queryVector) {
         this.searchCache.set(cacheKey, result);
       }
 
@@ -3534,21 +3451,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
         const entitiesWithEmbeddings = await Promise.all(
           chunk.map(async entity => {
-            let embedding = null;
-            if (this.embeddingService) {
-              try {
-                const text = Array.isArray(entity.observations)
-                  ? entity.observations.join('\n')
-                  : '';
-                embedding = await this.embeddingService.generateEmbedding(text);
-                // Same write-path dimension guard as createEntities: a mismatched
-                // vector throws into the catch and the entity persists with NULL.
-                this.assertEmbeddingDimension(embedding);
-              } catch (error) {
-                logger.warn(`Failed to generate embedding for entity: ${entity.name}`, error);
-                embedding = null;
-              }
-            }
+            const embedding = this.embeddingService ? await this.embedNewEntity(entity) : null;
 
             const now = Date.now();
             const row = {
@@ -3616,7 +3519,7 @@ export class Neo4jStorageProvider implements StorageProvider {
                   // Same rule as createEntities: observations are replaced only
                   // when the caller supplies some. With none, the new version
                   // inherits the live observations and its embedding stays NULL
-                  // (the one computed above is of empty text). An omitted domain
+                  // (the one computed above has no observations). An omitted domain
                   // keeps the live one; `entity.domain` is already normalised,
                   // so whether it was supplied comes from the raw input.
                   const suppliedObservations = JSON.parse(entity.observations) as string[];

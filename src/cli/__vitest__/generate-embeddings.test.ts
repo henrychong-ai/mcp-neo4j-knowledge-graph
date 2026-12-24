@@ -3,16 +3,17 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { DefaultEmbeddingService } from '../../embeddings/DefaultEmbeddingService.js';
+import type { EmbeddingService } from '../../embeddings/EmbeddingService.js';
+import { EmbeddingServiceFactory } from '../../embeddings/EmbeddingServiceFactory.js';
 import { prepareEntityText } from '../../embeddings/entityText.js';
+import { generateEmbeddings, parseArgs } from '../generate-embeddings.js';
 
-const mocks = vi.hoisted(() => ({ storage: vi.fn(), service: vi.fn(), dotenv: vi.fn() }));
+const mocks = vi.hoisted(() => ({ storage: vi.fn(), dotenv: vi.fn() }));
 
 vi.mock('dotenv', () => ({ default: { config: mocks.dotenv } }));
 vi.mock('../../storage/neo4j/Neo4jStorageProvider.js', () => ({
   Neo4jStorageProvider: mocks.storage,
-}));
-vi.mock('../../embeddings/EmbeddingServiceFactory.js', () => ({
-  EmbeddingServiceFactory: { createFromEnvironment: mocks.service },
 }));
 
 interface Stored {
@@ -49,11 +50,11 @@ function fakeService(during: (text: string) => void = () => {}) {
     during(text);
     return [1, 0];
   });
-  mocks.service.mockReturnValue({
+  vi.spyOn(EmbeddingServiceFactory, 'createFromEnvironment').mockReturnValue({
     generateEmbedding,
     getProviderInfo: () => ({ provider: 'test', model: 'model-a', dimensions: 2 }),
     getModelInfo: () => ({ name: 'model-a', dimensions: 2, version: '1' }),
-  });
+  } as unknown as EmbeddingService);
   return generateEmbedding;
 }
 
@@ -72,6 +73,8 @@ describe('embeddings:generate', () => {
     const print = (...parts: unknown[]) => void output.push(parts.join(' '));
     vi.spyOn(console, 'log').mockImplementation(print);
     vi.spyOn(console, 'error').mockImplementation(print);
+    mocks.storage.mockClear();
+    for (const name of ['EMBEDDING_API_KEY', 'MOCK_EMBEDDINGS']) vi.stubEnv(name, undefined);
     vi.stubEnv('OPENAI_API_KEY', 'made-up');
   });
 
@@ -81,7 +84,6 @@ describe('embeddings:generate', () => {
   });
 
   const run = async () => {
-    const { generateEmbeddings } = await import('../generate-embeddings.js');
     await generateEmbeddings();
     return output.join('\n');
   };
@@ -143,6 +145,62 @@ describe('embeddings:generate', () => {
     expect(generate).toHaveBeenCalledTimes(1);
     expect(printed).toContain('Skipping B');
     expect(printed).toContain('Succeeded: 1');
+  });
+
+  it('accepts EMBEDDING_API_KEY without OPENAI_API_KEY, as the server does', async () => {
+    const graph = fakeGraph(entity('A', 'a1', 'one'));
+    fakeService();
+    vi.stubEnv('OPENAI_API_KEY', undefined);
+    vi.stubEnv('EMBEDDING_API_KEY', 'made-up');
+
+    await run();
+
+    expect(graph.updateEntityEmbedding).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['no key is set', undefined],
+    ['only mock embeddings are set, in production', 'true'],
+  ])('refuses to run when %s, before it connects', async (_label, mock) => {
+    vi.stubEnv('OPENAI_API_KEY', undefined);
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('MOCK_EMBEDDINGS', mock);
+
+    await expect(generateEmbeddings()).rejects.toThrow('EMBEDDING_API_KEY or OPENAI_API_KEY');
+    expect(mocks.storage).not.toHaveBeenCalled();
+  });
+
+  it('refuses random embeddings in production, before it connects', async () => {
+    vi.spyOn(EmbeddingServiceFactory, 'createFromEnvironment').mockReturnValue(
+      new DefaultEmbeddingService(2)
+    );
+    vi.stubEnv('NODE_ENV', 'production');
+
+    await expect(generateEmbeddings()).rejects.toThrow('random');
+    expect(mocks.storage).not.toHaveBeenCalled();
+  });
+
+  it('reads its options', () => {
+    expect(parseArgs([])).toEqual({ batchSize: 10 });
+    expect(parseArgs(['--', '--limit', '5', '--force', '--batch-size', '20'])).toEqual({
+      limit: 5,
+      force: true,
+      batchSize: 20,
+    });
+  });
+
+  it.each([
+    [['--limit', 'ten'], '--limit'],
+    [['--limit', '5x'], '--limit'],
+    [['--limit', '0'], '--limit'],
+    [['--limit', '-5'], '--limit'],
+    [['--limit'], '--limit'],
+    [['--limit', '--force'], '--limit'],
+    [['--batch-size', '-1'], '--batch-size'],
+    [['--limit=5'], 'Unknown option: --limit=5'],
+    [['--limt', '5'], 'Unknown option: --limt'],
+  ])('refuses %j rather than embedding everything', (args, message) => {
+    expect(() => parseArgs(args)).toThrow(message);
   });
 
   it('gives the storage provider the configured vector size, which it checks on every save', async () => {

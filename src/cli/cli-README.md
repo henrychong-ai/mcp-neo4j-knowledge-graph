@@ -215,7 +215,7 @@ The system includes built-in diagnostic capabilities for troubleshooting vector 
 - **Index Status Check**: Verifies that the vector index exists and is in the ONLINE state
 - **Embedding Verification**: Checks if entities have valid embeddings
 - **Query Vector Validation**: Ensures query vectors have valid dimensions and non-zero L2-norm
-- **Fallback Search**: If vector search fails, the system falls back to text-based search
+- **Fallback Search**: If the query cannot be embedded, or the vector index query fails, `semantic_search` searches by text instead and logs why. A vector search that works and finds nothing returns an empty list
 - **Detailed Logging**: Comprehensive logging of vector search operations
 
 ### Debug Tools

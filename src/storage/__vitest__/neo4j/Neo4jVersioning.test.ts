@@ -11,6 +11,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
+import { prepareEntityText } from '../../../embeddings/entityText.js';
 import { Neo4jStorageProvider } from '../../neo4j/Neo4jStorageProvider';
 
 vi.mock('../../neo4j/Neo4jSchemaManager', () => ({
@@ -775,7 +776,9 @@ describe('Neo4j temporal versioning (v2.9.0)', () => {
         await provider.createEntities([
           { name: 'Alpha', entityType: 'person', observations: ['new fact'] },
         ]);
-        expect(generateEmbedding).toHaveBeenLastCalledWith('new fact');
+        expect(generateEmbedding).toHaveBeenLastCalledWith(
+          prepareEntityText({ name: 'Alpha', entityType: 'person', observations: ['new fact'] })
+        );
         expect(graph.liveNode('Alpha')?.embedding).toEqual(vector);
       });
 
@@ -834,10 +837,9 @@ describe('Neo4j temporal versioning (v2.9.0)', () => {
 
       it('does not stamp an embedding of empty text on kept observations', async () => {
         const vector = Array.from({ length: 1536 }, () => 0.1);
+        const generateEmbedding = vi.fn().mockResolvedValue(vector);
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (provider as any).embeddingService = {
-          generateEmbedding: vi.fn().mockResolvedValue(vector),
-        };
+        (provider as any).embeddingService = { generateEmbedding };
 
         await provider.createEntitiesBatch([
           { name: 'Alpha', entityType: 'person', observations: [] },
@@ -847,6 +849,9 @@ describe('Neo4j temporal versioning (v2.9.0)', () => {
         await provider.createEntitiesBatch([
           { name: 'Alpha', entityType: 'person', observations: ['new fact'] },
         ]);
+        expect(generateEmbedding).toHaveBeenLastCalledWith(
+          prepareEntityText({ name: 'Alpha', entityType: 'person', observations: ['new fact'] })
+        );
         expect(graph.liveNode('Alpha')?.embedding).toEqual(vector);
       });
     });

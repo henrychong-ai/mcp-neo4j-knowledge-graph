@@ -663,7 +663,7 @@ The following tools are available to LLM client hosts through the Model Context 
     - `semantic_weight` (number, optional): Weight of semantic results in hybrid search (0.0-1.0, default: 0.6)
   - Features:
     - Intelligently selects optimal search method (vector, keyword, or hybrid) based on query context
-    - Gracefully handles queries with no semantic matches through fallback mechanisms
+    - Searches by text when the query cannot be embedded or the vector index query fails; returns an empty list when nothing is similar enough
     - Maintains high performance with automatic optimization decisions
 
 - **get_entity_embedding**
@@ -1312,7 +1312,7 @@ The MCP server includes built-in diagnostic capabilities to help troubleshoot ve
 
 - **Embedding Verification**: The system checks if entities have valid embeddings and automatically generates them if missing
 - **Vector Index Status**: Verifies that the vector index exists and is in the ONLINE state
-- **Fallback Search**: If vector search fails, the system falls back to text-based search
+- **Fallback Search**: If the query cannot be embedded, or the vector index query fails, `semantic_search` searches by text instead and logs why. A vector search that works and finds nothing returns an empty list
 - **Detailed Logging**: Comprehensive logging of vector search operations for troubleshooting
 
 ### Debug Tools (when DEBUG=true)

@@ -7,13 +7,13 @@
  *   npm run embeddings:generate -- --force    # Regenerate all embeddings (even if exist)
  *
  * Requirements:
- *   - OPENAI_API_KEY environment variable must be set
+ *   - EMBEDDING_API_KEY or OPENAI_API_KEY environment variable must be set
  *   - Neo4j connection configured (NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD)
  */
 
 import dotenv from 'dotenv';
 
-import { positiveIntEnv } from '../config/numberEnv.js';
+import { parsePositiveInt, positiveIntEnv } from '../config/numberEnv.js';
 import type { IEmbeddingService } from '../embeddings/EmbeddingService.js';
 import { EmbeddingServiceFactory } from '../embeddings/EmbeddingServiceFactory.js';
 import { prepareEntityText } from '../embeddings/entityText.js';
@@ -27,17 +27,29 @@ interface GenerateEmbeddingsOptions {
 
 /**
  * Parse command line arguments
+ *
+ * @throws On an unknown option or a mistyped number: ignoring either could mean
+ *   embedding every entity, which costs money
  */
-function parseArgs(): GenerateEmbeddingsOptions {
-  const args = process.argv.slice(2);
+export function parseArgs(args: string[]): GenerateEmbeddingsOptions {
+  const count = (option: string, raw: string | undefined): number => {
+    const value = parsePositiveInt(raw);
+    if (value === undefined) {
+      throw new Error(`${option} needs a whole number above zero, such as ${option} 5`);
+    }
+    return value;
+  };
   const options: GenerateEmbeddingsOptions = {
     batchSize: 10, // Process 10 entities at a time
   };
 
   for (let i = 0; i < args.length; i++) {
     switch (args[i]) {
+      case '--': {
+        break;
+      }
       case '--limit': {
-        options.limit = Number.parseInt(args[++i] ?? '', 10);
+        options.limit = count('--limit', args[++i]);
         break;
       }
       case '--force': {
@@ -45,12 +57,15 @@ function parseArgs(): GenerateEmbeddingsOptions {
         break;
       }
       case '--batch-size': {
-        options.batchSize = Number.parseInt(args[++i] ?? '', 10);
+        options.batchSize = count('--batch-size', args[++i]);
         break;
       }
       case '--help': {
         printHelp();
         process.exit(0);
+      }
+      default: {
+        throw new Error(`Unknown option: ${args[i]} (--help lists the options)`);
       }
     }
   }
@@ -75,7 +90,8 @@ Options:
   --help             Show this help message
 
 Environment Variables:
-  OPENAI_API_KEY     Required: Your OpenAI API key
+  EMBEDDING_API_KEY  Required, unless OPENAI_API_KEY is set. The other EMBEDDING_*
+                     settings work as they do for the server
   NEO4J_URI          Neo4j connection URI (default: bolt://localhost:7687)
   NEO4J_USERNAME     Neo4j username (default: neo4j)
   NEO4J_PASSWORD     Neo4j password
@@ -118,13 +134,20 @@ async function embedEntity(
 async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Promise<void> {
   console.log('\n🚀 Starting embedding generation...\n');
 
-  // Validate OpenAI API key
-  if (!process.env['OPENAI_API_KEY']) {
-    console.error('❌ Error: OPENAI_API_KEY environment variable is not set');
-    console.error('   Please set your OpenAI API key:');
-    console.error('   export OPENAI_API_KEY=sk-your-key-here\n');
-    process.exit(1);
+  // The server's two checks, before anything is opened: a provider is configured,
+  // and random vectors never reach a production store.
+  if (!EmbeddingServiceFactory.hasEmbeddingProvider()) {
+    throw new Error('No embedding provider: set EMBEDDING_API_KEY or OPENAI_API_KEY');
   }
+  console.log('🤖 Initializing embedding service...');
+  const embeddingService = EmbeddingServiceFactory.createFromEnvironment();
+  if (!EmbeddingServiceFactory.shouldWriteEmbeddings(embeddingService)) {
+    throw new Error('Refusing to save random embeddings under NODE_ENV=production');
+  }
+  const modelInfo = embeddingService.getProviderInfo();
+  console.log(`   Provider: ${modelInfo.provider}`);
+  console.log(`   Model: ${modelInfo.model}`);
+  console.log(`   Dimensions: ${modelInfo.dimensions}\n`);
 
   // Create storage provider
   console.log('📊 Connecting to Neo4j...');
@@ -139,14 +162,6 @@ async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Prom
   });
 
   try {
-    // Create embedding service
-    console.log('🤖 Initializing OpenAI embedding service...');
-    const embeddingService = EmbeddingServiceFactory.createFromEnvironment();
-    const modelInfo = embeddingService.getProviderInfo();
-    console.log(`   Provider: ${modelInfo.provider}`);
-    console.log(`   Model: ${modelInfo.model}`);
-    console.log(`   Dimensions: ${modelInfo.dimensions}\n`);
-
     // Query entities
     const whereClause = options.force
       ? 'WHERE e.validTo IS NULL'
@@ -249,12 +264,14 @@ async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Prom
 
 // Main execution
 if (import.meta.url === `file://${process.argv[1]}`) {
-  dotenv.config();
-  const options = parseArgs();
-  generateEmbeddings(options).catch(error => {
-    console.error('Unhandled error:', error);
+  try {
+    const options = parseArgs(process.argv.slice(2));
+    dotenv.config();
+    await generateEmbeddings(options);
+  } catch (error) {
+    console.error(`❌ Error: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
-  });
+  }
 }
 
 export { generateEmbeddings };
