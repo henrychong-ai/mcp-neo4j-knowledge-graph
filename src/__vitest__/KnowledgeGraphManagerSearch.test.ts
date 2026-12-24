@@ -92,6 +92,35 @@ describe('KnowledgeGraphManager Search', () => {
     expect(result.entities[0].name).toBe('KeywordResult');
   });
 
+  it('passes limit, entityTypes and domain to a basic search', async () => {
+    await manager.search('test query', { limit: 3, entityTypes: ['person'], domain: 'work' });
+
+    expect(mockStorageProvider.searchNodes).toHaveBeenCalledWith('test query', {
+      limit: 3,
+      entityTypes: ['person'],
+      domain: 'work',
+      includeNullDomain: undefined,
+    });
+  });
+
+  it('keeps to the limit when the storage provider ignores it', async () => {
+    const named = (name: string) => ({ name, entityType: 'Test', observations: [] });
+    mockStorageProvider.searchNodes = vi.fn().mockResolvedValue({
+      entities: [named('A'), named('B'), named('C')],
+      relations: [
+        { from: 'A', to: 'B', relationType: 'knows' },
+        { from: 'B', to: 'C', relationType: 'knows' },
+      ],
+    });
+
+    const limited = await manager.search('test query', { limit: 2 });
+    expect(limited.entities.map(e => e.name)).toEqual(['A', 'B']);
+    expect(limited.relations).toHaveLength(1);
+
+    expect((await manager.search('test query', { limit: 0 })).entities).toEqual([]);
+    expect((await manager.search('test query')).entities).toHaveLength(3);
+  });
+
   it('should use semanticSearch when semanticSearch option is true', async () => {
     // Call the search method with semanticSearch option
     const result = await manager.search('test query', { semanticSearch: true });

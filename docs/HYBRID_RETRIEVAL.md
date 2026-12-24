@@ -359,7 +359,7 @@ Use the MCP tool with debug mode:
 
 ## Future Enhancements
 
-Potential improvements identified in TODO.md:
+Ideas only. None of these is planned:
 
 1. **A/B Testing Framework**: Compare hybrid vs. vector-only results
 2. **Baseline Metrics**: Collect quality metrics for optimization

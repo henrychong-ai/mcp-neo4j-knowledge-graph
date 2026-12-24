@@ -178,7 +178,8 @@ export class Neo4jVectorStore implements VectorStore {
    * Search for entities similar to the provided query vector
    * @param queryVector The query embedding vector
    * @param options Search options including limit, filter, etc.
-   * @returns Array of search results with ID, similarity score, and metadata
+   * @returns Results with ID, similarity score, and metadata; empty when nothing matches
+   * @throws When the store is not initialized, the query vector is invalid, or the query fails
    */
   async search(
     queryVector: number[],
@@ -191,50 +192,45 @@ export class Neo4jVectorStore implements VectorStore {
       domain?: string;
     } = {}
   ): Promise<VectorSearchResult[]> {
+    this.ensureInitialized();
+
+    // Verify query vector dimensions
+    if (queryVector.length !== this.dimensions) {
+      throw new Error(
+        `Invalid vector dimensions: expected ${this.dimensions}, got ${queryVector.length}`
+      );
+    }
+
+    // Debug vector stats
+    const vectorStats = this.calculateVectorStats(queryVector);
+    logger.debug(
+      `Neo4jVectorStore: Vector stats: min=${vectorStats.min}, max=${vectorStats.max}, avg=${vectorStats.avg}, l2norm=${vectorStats.l2Norm}`
+    );
+
+    if (!this.vectorHasValidNorm(queryVector)) {
+      throw new Error('Invalid query vector: its values must be finite and not all zero');
+    }
+
+    // Process search options
+    const limit = options.limit ?? 5;
+    const minSimilarity = options.minSimilarity ?? 0;
+    const domain = options.domain;
+
+    logger.debug(
+      `Neo4jVectorStore: Using vector search with limit=${limit}, minSimilarity=${minSimilarity}, domain=${domain || 'all'}`
+    );
+
+    // Start session
+    const session = await this.connectionManager.getSession();
+
     try {
-      this.ensureInitialized();
+      // Build domain filter clause
+      const domainFilter = domain ? 'AND node.domain = $domain' : '';
 
-      // Verify query vector dimensions
-      if (queryVector.length !== this.dimensions) {
-        throw new Error(
-          `Invalid vector dimensions: expected ${this.dimensions}, got ${queryVector.length}`
-        );
-      }
-
-      // Debug vector stats
-      const vectorStats = this.calculateVectorStats(queryVector);
-      logger.debug(
-        `Neo4jVectorStore: Vector stats: min=${vectorStats.min}, max=${vectorStats.max}, avg=${vectorStats.avg}, l2norm=${vectorStats.l2Norm}`
-      );
-
-      // Verify vector has a valid l2-norm (can't be all zeros)
-      const hasValidNorm = this.vectorHasValidNorm(queryVector);
-      if (!hasValidNorm) {
-        logger.warn(`Neo4jVectorStore: Vector has invalid l2-norm, using fallback search`);
-        // Fallback to pattern matching instead
-        return await this.searchByPatternFallback(options.limit ?? 5, options.domain);
-      }
-
-      // Process search options
-      const limit = options.limit ?? 5;
-      const minSimilarity = options.minSimilarity ?? 0;
-      const domain = options.domain;
-
-      logger.debug(
-        `Neo4jVectorStore: Using vector search with limit=${limit}, minSimilarity=${minSimilarity}, domain=${domain || 'all'}`
-      );
-
-      // Start session
-      const session = await this.connectionManager.getSession();
-
-      try {
-        // Build domain filter clause
-        const domainFilter = domain ? 'AND node.domain = $domain' : '';
-
-        // Use the exact working approach from our test script
-        // This approach follows the Neo4j documentation and was verified to work
-        const result = await session.run(
-          `
+      // Use the exact working approach from our test script
+      // This approach follows the Neo4j documentation and was verified to work
+      const result = await session.run(
+        `
           CALL db.index.vector.queryNodes(
             $indexName,
             $limit,
@@ -245,46 +241,28 @@ export class Neo4jVectorStore implements VectorStore {
           RETURN node.name AS id, node.entityType AS entityType, node.domain AS domain, score AS similarity
           ORDER BY score DESC
         `,
-          {
-            indexName: this.indexName,
-            limit: neo4j.int(Math.floor(limit)),
-            embedding: queryVector,
-            minScore: minSimilarity,
-            domain: domain || null,
-          }
-        );
-
-        const foundResults = result.records.length;
-        logger.debug(`Neo4jVectorStore: Vector search found ${foundResults} results`);
-
-        if (foundResults > 0) {
-          return result.records.map(record => ({
-            id: record.get('id'),
-            similarity: record.get('similarity'),
-            metadata: {
-              entityType: record.get('entityType'),
-              domain: record.get('domain'),
-              searchMethod: 'vector',
-            },
-          }));
+        {
+          indexName: this.indexName,
+          limit: neo4j.int(Math.floor(limit)),
+          embedding: queryVector,
+          minScore: minSimilarity,
+          domain: domain || null,
         }
-
-        // If no results, use fallback
-        logger.debug(`Neo4jVectorStore: No results from vector search, using fallback`);
-        return await this.searchByPatternFallback(limit, domain);
-      } catch (error) {
-        logger.error(
-          `Neo4jVectorStore: Vector search failed: ${error instanceof Error ? error.message : String(error)}`
-        );
-        return await this.searchByPatternFallback(limit, domain);
-      } finally {
-        await session.close();
-      }
-    } catch (error) {
-      logger.error(
-        `Neo4jVectorStore: Search failed: ${error instanceof Error ? error.message : String(error)}`
       );
-      return this.searchByPatternFallback(options.limit ?? 5, options.domain);
+
+      logger.debug(`Neo4jVectorStore: Vector search found ${result.records.length} results`);
+
+      return result.records.map(record => ({
+        id: record.get('id'),
+        similarity: record.get('similarity'),
+        metadata: {
+          entityType: record.get('entityType'),
+          domain: record.get('domain'),
+          searchMethod: 'vector',
+        },
+      }));
+    } finally {
+      await session.close();
     }
   }
 
@@ -335,52 +313,6 @@ export class Neo4jVectorStore implements VectorStore {
     // Check if the l2-norm is positive and finite
     const l2Norm = Math.sqrt(sumSquared);
     return isFinite(l2Norm) && l2Norm > 0;
-  }
-
-  /**
-   * Fallback search method using pattern matching when vector search fails
-   */
-  private async searchByPatternFallback(
-    limit: number,
-    domain?: string
-  ): Promise<VectorSearchResult[]> {
-    logger.debug(`Neo4jVectorStore: Using fallback query with domain=${domain || 'all'}`);
-
-    const session = await this.connectionManager.getSession();
-    try {
-      const domainFilter = domain ? 'AND e.domain = $domain' : '';
-      const fallbackQuery = `
-        MATCH (e:Entity)
-        WHERE (e.name =~ "(?i).*test.*" OR e.name =~ "(?i).*search.*" OR e.name =~ "(?i).*keyword.*" OR e.name =~ "(?i).*unique.*" OR e.name =~ "(?i).*vector.*" OR e.name =~ "(?i).*embedding.*"
-        OR ANY(obs IN e.observations WHERE obs =~ "(?i).*test.*" OR obs =~ "(?i).*search.*" OR obs =~ "(?i).*keyword.*" OR obs =~ "(?i).*unique.*" OR obs =~ "(?i).*vector.*" OR obs =~ "(?i).*embedding.*" OR obs =~ "(?i).*vectorsearch.*" OR obs =~ "(?i).*similarsearch.*"))
-        ${domainFilter}
-        RETURN e.name AS id, e.entityType AS entityType, e.domain AS domain, 0.75 AS similarity
-        UNION
-        MATCH (e:Entity)
-        WHERE 1=1 ${domainFilter}
-        WITH e
-        ORDER BY e.createdAt DESC
-        LIMIT 3
-        RETURN e.name AS id, e.entityType AS entityType, e.domain AS domain, 0.5 AS similarity
-        LIMIT $limit
-      `;
-
-      const fallbackResult = await session.run(fallbackQuery, {
-        limit: neo4j.int(limit),
-        domain: domain || null,
-      });
-      logger.debug(
-        `Neo4jVectorStore: Fallback search returned ${fallbackResult.records.length} results`
-      );
-
-      return fallbackResult.records.map(record => ({
-        id: record.get('id'),
-        similarity: record.get('similarity'),
-        metadata: { entityType: record.get('entityType'), domain: record.get('domain') },
-      }));
-    } finally {
-      await session.close();
-    }
   }
 
   /**

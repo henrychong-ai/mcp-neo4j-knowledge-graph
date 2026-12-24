@@ -349,6 +349,10 @@ Test files use Vitest with comprehensive mocking:
 
 ## Version History & Recent Bugfixes
 
+### v2.12.2 (2026-12-24) - Embedding Command, Basic Search, Vector Store Fallback
+
+`embeddings:generate` embeds what the background jobs embed and checks the version before it saves. A basic `search()` honours `limit` and `entityTypes`. `Neo4jVectorStore.search` returns nothing or throws instead of returning unrelated entities. `create_entities_batch` sizes entities from the call. Full detail in CHANGELOG.md.
+
 ### v2.12.1 (2026-12-24) - Stale Embeddings, Plain-Text Search, Number Settings
 
 An embedding is no longer saved on a version newer than the text it was made from. `search_nodes` and the keyword fallback treat the query as plain text. A mistyped number setting gives a warning and the default. Full detail in CHANGELOG.md.
@@ -704,8 +708,8 @@ services:
 
 **One helper owns versioning: `Neo4jStorageProvider.versionEntities(txc, inputs)`.** Every path that supersedes an existing entity version routes through it — `addObservations`, `addObservationsBatch`, `deleteObservations`, `updateEntitiesBatch`, and the upsert case of `createEntities`/`createEntitiesBatch`. Never hand-roll the close-old / create-new / recreate-relationships sequence again; four divergent copies of it caused two production data-corruption incidents.
 
-- **Every write transaction in the provider starts with `beginWrite(session)` (v2.12.0), never `session.beginTransaction()`.** It takes the graph-wide write lock before anything is read. Without it, concurrent writers each create a live version and observations are lost. All other writers wait for it, so send one query per list and keep network calls, such as embeddings, outside the transaction. Not locked: the job store, the vector store and the CLI commands. Run `kg:repair -- --apply` with no other writer active. It keeps only the newest live version's observations, whereas `versionEntities` merges them, so write to a multi-live name before repairing it.
-- **An embedding is saved only while the version it was made from is live (v2.12.1).** `updateEntityEmbedding` takes the id of the version that was read and throws when another has replaced it. The new version has no embedding, so the job retries (three attempts in all) and then the backfill finds it. The backfill looks only for a missing embedding, never a wrong one: pass the id whenever text is read, embedded and saved. `embeddings:generate` does not yet (`TODO.md`).
+- **Every write transaction in the provider starts with `beginWrite(session)` (v2.12.0), never `session.beginTransaction()`.** It takes the graph-wide write lock before anything is read. Without it, concurrent writers each create a live version and observations are lost. All other writers wait for it, so send one query per list and keep network calls, such as embeddings, outside the transaction. Not locked: the job store, the vector store and `kg:repair`. Run `kg:repair -- --apply` with no other writer active. It keeps only the newest live version's observations, whereas `versionEntities` merges them, so write to a multi-live name before repairing it.
+- **An embedding is saved only while the version it was made from is live (v2.12.1).** `updateEntityEmbedding` takes the id of the version that was read and throws when another has replaced it. The new version has no embedding, so the job retries (three attempts in all) and then the backfill finds it. The backfill looks only for a missing embedding, never a wrong one: pass the id whenever text is read, embedded and saved. `embeddings:generate` does too (v2.12.2), but does not retry: it reports the entity as failed.
 - **Several live versions of one name close at different milliseconds,** because `(name, validTo)` is unique.
 - **Match entities with `validTo IS NULL` when creating a relationship,** or it is attached to every past version.
 - **Copy relationships with `MERGE (newE)-[r:RELATES_TO {id: rel.id}]->(to) ON CREATE SET r += $props`, never `CREATE`.** A batch holding BOTH ends of a relationship copies it twice (outgoing for one entity, incoming for the other); `CREATE` doubled the count on every joint batch, reaching 39,382 physical edges for 15 logical ones and exhausting `db.memory.transaction.max` (512 MiB).

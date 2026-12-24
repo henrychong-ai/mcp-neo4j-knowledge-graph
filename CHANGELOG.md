@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.12.2] - 2026-12-24
+
+### Fixed
+
+- **`embeddings:generate` could save an embedding of old text.** It read every entity when the run started and saved by name. It now reads each entity just before embedding it, and saves only if that version is still the live one. An entity that changes in between is reported as failed; run the command again for it.
+- `embeddings:generate` embeds the same text as the background jobs: the name and type as well as the observations. Entities without observations are no longer skipped, and the model name is stored with the embedding.
+- `embeddings:generate` always checks the vector size, against 1536 when `NEO4J_VECTOR_DIMENSIONS` is not set. A vector index that it creates has the configured size.
+- **`KnowledgeGraphManager.search()` without semantic search ignored `limit` and `entityTypes`.** Library callers only: the tools never take this path.
+- **The vector store could return entities that had nothing to do with the query.** When a search failed or found nothing, `Neo4jVectorStore.search` returned entities that contained fixed words such as "test", and the newest ones, with made-up scores. It now returns an empty list when nothing matches, and throws when the search fails. `KnowledgeGraphManager.findSimilarEntities` catches the error and returns an empty list, unless the storage provider has a vector search of its own. Library callers only: the tools do not use this search.
+
+### Changed
+
+- `create_entities_batch` no longer reads back the entities it wrote to check their size. It still reads one that was given no observations, because an existing entity then keeps its own.
+- An embedding made by an earlier `embeddings:generate` keeps its old form until the entity next changes. `embeddings:generate -- --force` replaces every one, which makes one embedding request per entity.
+
 ## [2.12.1] - 2026-12-24
 
 ### Fixed

@@ -257,40 +257,16 @@ describe('Neo4jVectorStore', () => {
       // @ts-expect-error - Setting private property for testing
       vectorStore.initialized = false;
 
-      // Mock the ensureInitialized method to throw the expected error
-      const ensureInitializedSpy = vi
-        .spyOn(vectorStore as any, 'ensureInitialized')
-        .mockImplementation(() => {
-          throw new Error('Neo4j vector store not initialized. Call initialize() first.');
-        });
-
-      // Mock the searchByPatternFallback to ensure it doesn't return results
-      vi.spyOn(vectorStore as any, 'searchByPatternFallback').mockImplementation(() => {
-        throw new Error('Neo4j vector store not initialized');
-      });
-
       // Act & Assert
-      await expect(vectorStore.search([0, 0, 0, 0])).rejects.toThrow(
+      await expect(vectorStore.search([0, 0, 0, 1])).rejects.toThrow(
         'Neo4j vector store not initialized'
       );
-
-      // Verify mocks were called
-      expect(ensureInitializedSpy).toHaveBeenCalled();
     });
 
     it('should validate vector dimensions', async () => {
       // Arrange
       // @ts-expect-error - Setting private property for testing
       vectorStore.initialized = true;
-
-      // Mock vector dimensions validation by catching the error in the searchByPatternFallback
-      // Since the implementation catches the dimension error and calls fallback
-      const expectedError = new Error('Invalid vector dimensions: expected 4, got 3');
-
-      // Mock the fallback to rethrow the specific error we want to test
-      vi.spyOn(vectorStore as any, 'searchByPatternFallback').mockImplementation(() => {
-        throw expectedError;
-      });
 
       // Act & Assert
       await expect(vectorStore.search([0, 0, 0])).rejects.toThrow(

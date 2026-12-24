@@ -14,12 +14,10 @@
 import dotenv from 'dotenv';
 
 import { positiveIntEnv } from '../config/numberEnv.js';
+import type { IEmbeddingService } from '../embeddings/EmbeddingService.js';
 import { EmbeddingServiceFactory } from '../embeddings/EmbeddingServiceFactory.js';
+import { prepareEntityText } from '../embeddings/entityText.js';
 import { Neo4jStorageProvider } from '../storage/neo4j/Neo4jStorageProvider.js';
-// Logger available if needed: import { logger } from '../utils/logger.js';
-
-// Load environment variables
-dotenv.config();
 
 interface GenerateEmbeddingsOptions {
   limit?: number;
@@ -90,6 +88,31 @@ Examples:
 }
 
 /**
+ * Embed one entity as the background jobs do: the same text, read just before it
+ * is embedded, and saved only while the version that was read is still live.
+ *
+ * @returns The entity, or null when it no longer exists
+ * @throws When the entity changed while its embedding was generated
+ */
+async function embedEntity(
+  storageProvider: Neo4jStorageProvider,
+  embeddingService: IEmbeddingService,
+  name: string
+): Promise<{ entityType: string } | null> {
+  const entity = await storageProvider.getEntity(name);
+  if (!entity) {
+    return null;
+  }
+  const vector = await embeddingService.generateEmbedding(prepareEntityText(entity));
+  await storageProvider.updateEntityEmbedding(
+    name,
+    { vector, model: embeddingService.getModelInfo().name, lastUpdated: Date.now() },
+    entity.id
+  );
+  return entity;
+}
+
+/**
  * Generate embeddings for entities in the knowledge graph
  */
 async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Promise<void> {
@@ -111,6 +134,7 @@ async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Prom
       username: process.env['NEO4J_USERNAME'] || 'neo4j',
       password: process.env['NEO4J_PASSWORD'] || '',
       database: process.env['NEO4J_DATABASE'] || 'neo4j',
+      vectorDimensions: positiveIntEnv('NEO4J_VECTOR_DIMENSIONS', 1536),
     },
   });
 
@@ -134,26 +158,23 @@ async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Prom
     const query = `
       MATCH (e:Entity)
       ${whereClause}
-      RETURN e.name AS name, e.observations AS observations, e.entityType AS entityType
-      ORDER BY e.name
+      RETURN DISTINCT e.name AS name
+      ORDER BY name
       ${limitClause}
     `;
 
     const connectionManager = storageProvider.getConnectionManager();
     const result = await connectionManager.executeQuery(query, {});
-    const entities = result.records.map(record => ({
-      name: record.get('name'),
-      observations: record.get('observations'),
-      entityType: record.get('entityType'),
-    }));
+    // Names only: the text is read when each entity's turn comes.
+    const names = result.records.map(record => String(record.get('name')));
 
-    if (entities.length === 0) {
+    if (names.length === 0) {
       console.log('✅ All entities already have embeddings!\n');
       await storageProvider.close();
       return;
     }
 
-    console.log(`   Found ${entities.length} entities to process\n`);
+    console.log(`   Found ${names.length} entities to process\n`);
 
     // Process in batches
     const batchSize = options.batchSize || 10;
@@ -161,60 +182,26 @@ async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Prom
     let succeeded = 0;
     let failed = 0;
 
-    for (let i = 0; i < entities.length; i += batchSize) {
-      const batch = entities.slice(i, Math.min(i + batchSize, entities.length));
+    for (let i = 0; i < names.length; i += batchSize) {
+      const batch = names.slice(i, Math.min(i + batchSize, names.length));
       const batchNum = Math.floor(i / batchSize) + 1;
-      const totalBatches = Math.ceil(entities.length / batchSize);
+      const totalBatches = Math.ceil(names.length / batchSize);
 
       console.log(`📦 Processing batch ${batchNum}/${totalBatches} (${batch.length} entities)...`);
 
-      for (const entity of batch) {
+      for (const name of batch) {
         try {
-          // Prepare text from observations
-          const observations = Array.isArray(entity.observations)
-            ? entity.observations
-            : JSON.parse(entity.observations || '[]');
-          const text = observations.join('\n');
-
-          if (!text || text.trim().length === 0) {
-            console.log(`   ⚠️  Skipping ${entity.name}: no observations`);
+          const entity = await embedEntity(storageProvider, embeddingService, name);
+          if (entity === null) {
+            console.log(`   ⚠️  Skipping ${name}: deleted since the run started`);
             processed++;
             continue;
           }
 
-          // Generate embedding
-          const embedding = await embeddingService.generateEmbedding(text);
-
-          // Write-path dimension guard (mirrors Neo4jStorageProvider.assertEmbeddingDimension):
-          // this CLI writes raw Cypher, so it must enforce the same invariant itself.
-          const expectedDims = process.env['NEO4J_VECTOR_DIMENSIONS']
-            ? positiveIntEnv('NEO4J_VECTOR_DIMENSIONS', 1536)
-            : undefined;
-          if (expectedDims !== undefined && embedding.length !== expectedDims) {
-            throw new Error(
-              `Embedding dimension mismatch: got ${embedding.length}, vector index expects ` +
-                `${expectedDims} (NEO4J_VECTOR_DIMENSIONS) — refusing to write a corrupt vector.`
-            );
-          }
-
-          // Update entity
-          const updateQuery = `
-            MATCH (e:Entity {name: $name})
-            WHERE e.validTo IS NULL
-            SET e.embedding = $embedding, e.updatedAt = $now
-            RETURN e.name
-          `;
-
-          await connectionManager.executeQuery(updateQuery, {
-            name: entity.name,
-            embedding,
-            now: Date.now(),
-          });
-
-          console.log(`   ✅ ${entity.name} (${entity.entityType})`);
+          console.log(`   ✅ ${name} (${entity.entityType})`);
           succeeded++;
         } catch (error) {
-          console.error(`   ❌ Failed: ${entity.name}`);
+          console.error(`   ❌ Failed: ${name}`);
           console.error(`      Error: ${error instanceof Error ? error.message : String(error)}`);
           failed++;
         }
@@ -223,11 +210,11 @@ async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Prom
       }
 
       // Progress summary
-      const progress = ((processed / entities.length) * 100).toFixed(1);
-      console.log(`   Progress: ${processed}/${entities.length} (${progress}%)\n`);
+      const progress = ((processed / names.length) * 100).toFixed(1);
+      console.log(`   Progress: ${processed}/${names.length} (${progress}%)\n`);
 
       // Rate limiting: small delay between batches
-      if (i + batchSize < entities.length) {
+      if (i + batchSize < names.length) {
         await new Promise(resolve => setTimeout(resolve, 1000));
       }
     }
@@ -240,6 +227,7 @@ async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Prom
     console.log(`   ✅ Succeeded: ${succeeded}`);
     if (failed > 0) {
       console.log(`   ❌ Failed: ${failed}`);
+      console.log('   Run the command again for an entity that changed during the run.');
     }
     console.log('═══════════════════════════════════════════════════\n');
 
@@ -261,6 +249,7 @@ async function generateEmbeddings(options: GenerateEmbeddingsOptions = {}): Prom
 
 // Main execution
 if (import.meta.url === `file://${process.argv[1]}`) {
+  dotenv.config();
   const options = parseArgs();
   generateEmbeddings(options).catch(error => {
     console.error('Unhandled error:', error);

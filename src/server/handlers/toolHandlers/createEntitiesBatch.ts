@@ -30,7 +30,11 @@ export async function handleCreateEntitiesBatch(
   );
 
   // Additive, fail-open: flag any entity this write created near the open_nodes cap.
-  const warnings = await collectWriteSizeWarnings(knowledgeGraphManager, extractWrittenNames(args));
+  const warnings = await collectWriteSizeWarnings(
+    knowledgeGraphManager,
+    extractWrittenNames(args),
+    result?.successful
+  );
   const payload = attachWriteWarnings(result, warnings);
 
   return {

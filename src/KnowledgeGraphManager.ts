@@ -423,7 +423,12 @@ export class KnowledgeGraphManager {
 
   async searchNodes(
     query: string,
-    options: { domain?: string | undefined; includeNullDomain?: boolean | undefined } = {}
+    options: {
+      limit?: number | undefined;
+      entityTypes?: string[] | undefined;
+      domain?: string | undefined;
+      includeNullDomain?: boolean | undefined;
+    } = {}
   ): Promise<KnowledgeGraph> {
     if (!this.storageProvider) {
       throw new Error('Storage provider is required to search nodes');
@@ -739,20 +744,20 @@ export class KnowledgeGraphManager {
             logger.warn(fallbackMessage);
           }
           return this.applyExplicitLimit(
-            await this.storageProvider.searchNodes(query, this.keywordFallbackOptions(options)),
+            await this.storageProvider.searchNodes(query, this.keywordSearchOptions(options)),
             options.limit
           );
         } catch (error) {
           logger.error('Provider semanticSearch failed, falling back to basic search', error);
           return this.applyExplicitLimit(
-            await this.storageProvider.searchNodes(query, this.keywordFallbackOptions(options)),
+            await this.storageProvider.searchNodes(query, this.keywordSearchOptions(options)),
             options.limit
           );
         }
       } else if (this.storageProvider) {
         // Fall back to searchNodes if semanticSearch is not available in the provider
         return this.applyExplicitLimit(
-          await this.storageProvider.searchNodes(query, this.keywordFallbackOptions(options)),
+          await this.storageProvider.searchNodes(query, this.keywordSearchOptions(options)),
           options.limit
         );
       }
@@ -783,7 +788,7 @@ export class KnowledgeGraphManager {
             return this.applyExplicitLimit(
               await (this.storageProvider as StorageProvider).searchNodes(
                 query,
-                this.keywordFallbackOptions(options)
+                this.keywordSearchOptions(options)
               ),
               options.limit
             );
@@ -795,19 +800,19 @@ export class KnowledgeGraphManager {
     }
 
     // Use basic search
-    return this.searchNodes(query, {
-      domain: options.domain,
-      includeNullDomain: options.includeNullDomain,
-    });
+    return this.applyExplicitLimit(
+      await this.searchNodes(query, this.keywordSearchOptions(options)),
+      options.limit
+    );
   }
 
   /**
-   * Build the option set forwarded to keyword-only `searchNodes` fallbacks (v2.7.1).
-   * Forwards every option the keyword path can honour — `limit` (also enforced
-   * post-hoc by applyExplicitLimit), `entityTypes`, and the domain filters — so
-   * degraded mode keeps as much of the semantic_search contract as possible.
+   * Build the option set for every keyword search: a basic `search()`, and the
+   * fallbacks of a semantic one (v2.7.1). Forwards all that the keyword path can
+   * honour: `limit` (also enforced post-hoc by applyExplicitLimit), `entityTypes`,
+   * and the domain filters.
    */
-  private keywordFallbackOptions(options: {
+  private keywordSearchOptions(options: {
     limit?: number | undefined;
     entityTypes?: string[];
     domain?: string;
@@ -827,7 +832,7 @@ export class KnowledgeGraphManager {
   }
 
   /**
-   * Honour an explicit caller limit on a keyword-fallback result (v2.7.0).
+   * Honour an explicit caller limit on a keyword-search result (v2.7.0).
    * No limit given → the graph passes through unchanged (keyword search keeps
    * its own result-size semantics); an explicit limit is enforced exactly,
    * matching the documented semantic_search contract even in degraded mode.

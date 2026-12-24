@@ -12,10 +12,12 @@ import {
 } from '../../../__test-utils__/liveDatabase.js';
 import { runRepair } from '../../../cli/repair-relationships.js';
 import { KnowledgeGraphManager } from '../../../KnowledgeGraphManager.js';
+import { handleCreateEntitiesBatch } from '../../../server/handlers/toolHandlers/createEntitiesBatch.js';
 import type { Relation } from '../../../types/relation.js';
 import type { Neo4jConnectionManager } from '../../neo4j/Neo4jConnectionManager.js';
 import { Neo4jSchemaManager } from '../../neo4j/Neo4jSchemaManager.js';
 import { Neo4jStorageProvider } from '../../neo4j/Neo4jStorageProvider.js';
+import { Neo4jVectorStore } from '../../neo4j/Neo4jVectorStore.js';
 
 describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', () => {
   let db: Neo4jConnectionManager;
@@ -454,6 +456,52 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     expect((await store.searchNodes(entityType.toLowerCase())).entities.map(e => e.name)).toEqual([
       name,
     ]);
+  });
+
+  it('a basic search keeps to the limit and the entity types', async () => {
+    const token = uniqueName('basic');
+    const note = (suffix: string, entityType: string) => ({
+      name: `${token}-${suffix}`,
+      entityType,
+      observations: [],
+    });
+    await store.createEntities([note('a', 'note'), note('b', 'note'), note('c', 'person')]);
+    const manager = new KnowledgeGraphManager({ storageProvider: store });
+
+    expect((await manager.search(token, { limit: 2 })).entities).toHaveLength(2);
+    expect(
+      (await manager.search(token, { entityTypes: ['person'] })).entities.map(e => e.name)
+    ).toEqual([`${token}-c`]);
+  });
+
+  it('create_entities_batch warns about a large entity, whether or not the call supplies its text', async () => {
+    const name = uniqueName('large');
+    const manager = new KnowledgeGraphManager({ storageProvider: store });
+    const warned = async (observations: string[]) => {
+      const entities = [{ name, entityType: 'test', observations }];
+      const response = await handleCreateEntitiesBatch({ entities }, manager);
+      const { warnings = [] } = JSON.parse(response.content[0].text);
+      return warnings.map((warning: { name: string }) => warning.name);
+    };
+
+    expect(await warned(['z'.repeat(80_000)])).toEqual([name]);
+    // The second call keeps the stored observations.
+    expect(await warned([])).toEqual([name]);
+    expect(await warned(['short'])).toEqual([]);
+  });
+
+  it('the vector store returns nothing, not other entities, when nothing is similar', async () => {
+    const domain = uniqueName('unembedded');
+    await store.createEntities([
+      { name: uniqueName('test'), entityType: 'test', observations: ['a test'], domain },
+    ]);
+    const dimensions = liveDatabaseConfig().vectorDimensions;
+    const vectors = new Neo4jVectorStore({ connectionManager: db, dimensions });
+    await vectors.initialize();
+    const query = Array.from({ length: dimensions }, () => 1);
+
+    expect(await vectors.search(query, { domain })).toEqual([]);
+    await expect(vectors.search(query.map(() => 0))).rejects.toThrow('Invalid query vector');
   });
 
   it('finds the nearest embedding and refuses one of the wrong size', async () => {

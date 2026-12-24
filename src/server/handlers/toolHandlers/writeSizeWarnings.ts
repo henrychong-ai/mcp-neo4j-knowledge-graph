@@ -11,7 +11,7 @@
  */
 
 import { getEntitySizeConfig } from '../../../config/entitySize.js';
-import { estimateEntitySize } from '../../../maintenance/EntitySizeService.js';
+import { estimateEntitySize, type SizeableEntity } from '../../../maintenance/EntitySizeService.js';
 import { logger } from '../../../utils/logger.js';
 
 /** A single non-fatal size warning for a written entity. */
@@ -62,12 +62,17 @@ export function extractWrittenNames(args: Record<string, unknown>): string[] {
  *
  * @param knowledgeGraphManager Knowledge graph manager instance
  * @param names Names of the entities that were written
+ * @param created Entities a create call stored. One with observations replaced whatever
+ *   was stored, so it is sized from the call. One without may have kept earlier
+ *   observations, so it is read back, like every other name. (An existing entity also
+ *   keeps its domain when the call omits it; that short name is not counted.)
  * @returns WARN/CRITICAL warnings (empty when disabled or on any error)
  */
 export async function collectWriteSizeWarnings(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   knowledgeGraphManager: any,
-  names: string[]
+  names: string[],
+  created: SizeableEntity[] = []
 ): Promise<WriteSizeWarning[]> {
   try {
     const cfg = getEntitySizeConfig();
@@ -80,8 +85,11 @@ export async function collectWriteSizeWarnings(
       return [];
     }
 
-    const graph = await knowledgeGraphManager.openNodes(unique);
-    const entities = graph?.entities ?? [];
+    const written = created.filter(entity => (entity.observations?.length ?? 0) > 0);
+    const known = new Set(written.map(entity => entity.name));
+    const unknown = unique.filter(name => !known.has(name));
+    const graph = unknown.length > 0 ? await knowledgeGraphManager.openNodes(unknown) : undefined;
+    const entities = [...written, ...(graph?.entities ?? [])];
     const warnings: WriteSizeWarning[] = [];
 
     for (const entity of entities) {

@@ -402,174 +402,40 @@ describe('Neo4jVectorStore', () => {
       );
     });
 
-    it('should use fallback for invalid vector dimensions', async () => {
-      // The search method catches errors internally and uses fallback
-      const fallbackRecords = [
-        {
-          get: vi.fn((key: string) => {
-            const values: Record<string, unknown> = {
-              id: 'fallback',
-              entityType: 'test',
-              domain: null,
-              similarity: 0.5,
-            };
-            return values[key];
-          }),
-        },
-      ];
-      session.run.mockResolvedValueOnce({ records: fallbackRecords });
-
-      const results = await vectorStore.search(createValidVector(768));
-
-      // Should return fallback results instead of throwing
-      expect(results).toHaveLength(1);
+    it('returns nothing when no entity is similar enough, and looks no further', async () => {
+      expect(await vectorStore.search(createValidVector(), { minSimilarity: 0.9 })).toEqual([]);
+      expect(session.run).toHaveBeenCalledTimes(1);
     });
 
-    it('should use fallback for zero vectors', async () => {
-      // Fallback query result
-      const fallbackRecords = [
-        {
-          get: vi.fn((key: string) => {
-            const values: Record<string, unknown> = {
-              id: 'fallback1',
-              entityType: 'test',
-              domain: null,
-              similarity: 0.75,
-            };
-            return values[key];
-          }),
-        },
-      ];
-      session.run.mockResolvedValueOnce({ records: fallbackRecords });
-
-      const results = await vectorStore.search(createZeroVector());
-
-      expect(results).toHaveLength(1);
-      expect(results[0].id).toBe('fallback1');
+    it.each([
+      ['has the wrong size', createValidVector(768), 'Invalid vector dimensions'],
+      ['is all zeros', createZeroVector(), 'Invalid query vector'],
+      ['holds an infinite value', [Infinity, ...createValidVector(1535)], 'Invalid query vector'],
+      ['holds NaN', [NaN, ...createValidVector(1535)], 'Invalid query vector'],
+    ])('rejects a query vector that %s, without a query', async (_label, vector, message) => {
+      await expect(vectorStore.search(vector)).rejects.toThrow(message);
+      expect(session.run).not.toHaveBeenCalled();
     });
 
-    it('should use fallback when vector search returns no results', async () => {
-      // First call returns no results (vector search)
-      session.run.mockResolvedValueOnce({ records: [] });
-      // Second call is fallback
-      const fallbackRecords = [
-        {
-          get: vi.fn((key: string) => {
-            const values: Record<string, unknown> = {
-              id: 'fallback2',
-              entityType: 'test',
-              domain: null,
-              similarity: 0.5,
-            };
-            return values[key];
-          }),
-        },
-      ];
-      session.run.mockResolvedValueOnce({ records: fallbackRecords });
-
-      const results = await vectorStore.search(createValidVector());
-
-      expect(results).toHaveLength(1);
-      expect(results[0].id).toBe('fallback2');
-    });
-
-    it('should use fallback when vector search throws error', async () => {
-      session.run.mockRejectedValueOnce(new Error('Vector search failed'));
-      const fallbackRecords = [
-        {
-          get: vi.fn((key: string) => {
-            const values: Record<string, unknown> = {
-              id: 'fallback3',
-              entityType: 'test',
-              domain: null,
-              similarity: 0.5,
-            };
-            return values[key];
-          }),
-        },
-      ];
-      session.run.mockResolvedValueOnce({ records: fallbackRecords });
-
-      const results = await vectorStore.search(createValidVector());
-
-      expect(results).toHaveLength(1);
-    });
-
-    it('should use fallback when not initialized', async () => {
+    it('rejects when it is not initialized', async () => {
       vectorStore.initialized = false;
 
-      // The search method catches errors internally and uses fallback
-      const fallbackRecords = [
-        {
-          get: vi.fn((key: string) => {
-            const values: Record<string, unknown> = {
-              id: 'fallback',
-              entityType: 'test',
-              domain: null,
-              similarity: 0.5,
-            };
-            return values[key];
-          }),
-        },
-      ];
-      session.run.mockResolvedValueOnce({ records: fallbackRecords });
-
-      const results = await vectorStore.search(createValidVector());
-
-      // Should return fallback results instead of throwing
-      expect(results).toHaveLength(1);
+      await expect(vectorStore.search(createValidVector())).rejects.toThrow('not initialized');
+      expect(session.run).not.toHaveBeenCalled();
     });
 
-    it('should handle vector with infinite values', async () => {
-      const invalidVector = createValidVector();
-      invalidVector[0] = Infinity;
+    it('rejects when the query fails, and closes the session', async () => {
+      session.run.mockRejectedValueOnce(new Error('Vector search failed'));
 
-      // Should use fallback
-      const fallbackRecords = [
-        {
-          get: vi.fn((key: string) => {
-            const values: Record<string, unknown> = {
-              id: 'fallback4',
-              entityType: 'test',
-              domain: null,
-              similarity: 0.5,
-            };
-            return values[key];
-          }),
-        },
-      ];
-      session.run.mockResolvedValueOnce({ records: fallbackRecords });
-
-      const results = await vectorStore.search(invalidVector);
-
-      expect(results).toHaveLength(1);
+      await expect(vectorStore.search(createValidVector())).rejects.toThrow('Vector search failed');
+      expect(session.run).toHaveBeenCalledTimes(1);
+      expect(session.close).toHaveBeenCalledTimes(1);
     });
 
-    it('should return fallback results when outer try-catch triggers', async () => {
-      vectorStore.initialized = true;
-      // Make getSession throw to trigger outer catch
+    it('rejects when no session can be opened', async () => {
       connectionManager.getSession.mockRejectedValueOnce(new Error('Session failed'));
 
-      // Fallback should still work
-      connectionManager.getSession.mockResolvedValueOnce(session);
-      const fallbackRecords = [
-        {
-          get: vi.fn((key: string) => {
-            const values: Record<string, unknown> = {
-              id: 'fallback5',
-              entityType: 'test',
-              domain: null,
-              similarity: 0.5,
-            };
-            return values[key];
-          }),
-        },
-      ];
-      session.run.mockResolvedValueOnce({ records: fallbackRecords });
-
-      const results = await vectorStore.search(createValidVector());
-
-      expect(results).toHaveLength(1);
+      await expect(vectorStore.search(createValidVector())).rejects.toThrow('Session failed');
     });
   });
 
@@ -718,31 +584,6 @@ describe('Neo4jVectorStore', () => {
         connectionManager: connectionManager as unknown as Neo4jConnectionManager,
       });
       vectorStore.initialized = true;
-    });
-
-    it('should detect invalid vector with NaN values', async () => {
-      const invalidVector = createValidVector();
-      invalidVector[100] = NaN;
-
-      const fallbackRecords = [
-        {
-          get: vi.fn((key: string) => {
-            const values: Record<string, unknown> = {
-              id: 'fallback',
-              entityType: 'test',
-              domain: null,
-              similarity: 0.5,
-            };
-            return values[key];
-          }),
-        },
-      ];
-      session.run.mockResolvedValueOnce({ records: fallbackRecords });
-
-      const results = await vectorStore.search(invalidVector);
-
-      // Should use fallback due to invalid vector
-      expect(results[0].id).toBe('fallback');
     });
 
     it('should accept valid normalized vector', async () => {

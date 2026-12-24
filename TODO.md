@@ -2,14 +2,11 @@
 
 Open work only. Finished items are in [`docs/archive/2026-todo-history.md`](docs/archive/2026-todo-history.md), and releases are in [`CHANGELOG.md`](CHANGELOG.md).
 
-**Last reviewed:** 2026-12-24, for v2.12.1.
+**Last reviewed:** 2026-12-24, for v2.12.2.
 
 ## Open
 
-- [ ] **`embeddings:generate` can save an old embedding.** It reads every entity at the start of its run and saves by name, so an entity that changes during the run gets the embedding of its old text. The background jobs check the version (v2.12.1); this command does not. It also embeds the observations without the name and type, unlike the jobs.
-- [ ] **Non-semantic `search()` ignores `limit` and `entityTypes`.** `KnowledgeGraphManager.search()` without `semanticSearch` passes only the domain filters to `searchNodes`. Library callers only: the MCP tools never take this path.
 - [ ] **`RerankerService.topN` getter has no caller** since v2.7.0. Removing it changes the public API, so it waits for the next major version.
-- [ ] **`create_entities_batch` reads entities back only to size them** for its write warning. One extra query per call. See [the v2.8.0 findings](docs/residual-review-findings/20260626-oversized-entity-flagging.md), item 1.
 
 ## Closed without a change
 
