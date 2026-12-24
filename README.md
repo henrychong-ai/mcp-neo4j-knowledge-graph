@@ -657,7 +657,7 @@ The following tools are available to LLM client hosts through the Model Context 
     - `query` (string): The text query to search for semantically
     - `limit` (number, optional): Maximum results to return (default: 10; with a reranker configured, default: 5 reranked best-first — an explicit `limit` is always honoured exactly)
     - `min_similarity` (number, optional): Minimum similarity threshold on Neo4j's normalised cosine scale (0.0-1.0, where 0.5 ≈ unrelated; default: 0 = disabled — see [Result counts, ordering & `min_similarity`](#result-counts-ordering--min_similarity))
-    - `entity_types` (string[], optional): Filter results by entity types
+    - `entity_types` (string[], optional): Filter results by entity types. Known limit: applied only when the search falls back to text, not when the vector search works
     - `domain` (string, optional): Filter by user-defined domain. Omit to search all domains
     - `hybrid_search` (boolean, optional): Combine keyword and semantic search (default: true)
     - `semantic_weight` (number, optional): Weight of semantic results in hybrid search (0.0-1.0, default: 0.6)
