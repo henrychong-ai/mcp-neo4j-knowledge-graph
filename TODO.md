@@ -7,6 +7,8 @@ Open work only. Finished items are in [`docs/archive/2026-todo-history.md`](docs
 ## Open
 
 - [ ] **`RerankerService.topN` getter has no caller** since v2.7.0. Removing it changes the public API, so it waits for the next major version.
+- [ ] **Observation text that is not valid JSON.** A read that returns such an entity throws, and a write treats its observations as empty. No version of this server writes such text. If it turns up, treat the text as a single observation.
+- [ ] **Entities without an `id`** (from before versioning) are updated in place by name, which would also match past versions of that name, and they keep their old embedding. Writes since versioning always set an `id`.
 
 ## Closed without a change
 
