@@ -410,7 +410,7 @@ Semantic search queries are automatically cached for improved performance:
 **Cache Behavior:**
 
 - **Cache Hits**: Sub-millisecond response for repeated queries
-- **Automatic Invalidation**: A write clears the cache of the server that made it (create_entities, add_observations, delete_entities, etc.). Known limit: `add_observations_batch` does not, and neither does a write by another client, so a repeated search can show the state before such a write for up to 5 minutes
+- **Automatic Invalidation**: A write clears the cache of the server that made it (create_entities, add_observations, delete_entities, etc.). Known limit: `add_observations_batch` does not, nor `saveGraph` of the storage provider, which no tool calls, nor a write by another client, so a repeated search can show the state before such a write for up to 5 minutes
 - **Intelligent Keying**: Considers query text, limit, similarity threshold, entity types, domain, and hybrid config
 - **Incomplete results** are not cached (v2.12.3+)
 - **Metrics Integration**: Cache hits/misses tracked via Prometheus (when enabled)
@@ -781,12 +781,14 @@ Two env knobs govern the reranker, and they mean different things:
 
 **Filters:** `domain`, `include_null_domain`, `entity_types` and `min_similarity` are part of the vector search, not applied to its result (v2.12.3+). Past versions of an entity take no places, and each name is returned once. The vector search picks the entities; the hybrid score and the reranker only order them.
 
-- **Up to 10,000 live entities match the domain and types** (without a filter: are in the graph): the query is compared with each of them. You get the best `limit` matches, exactly.
-- **More than that:** the vector index offers candidates. It is approximate, and so are its scores, so a better match can be missed, and one very close to `min_similarity` can fall on either side. When too few candidates can be used, the search asks for more, up to 10,000, and then compares the query with every match.
+- **Up to 10,000 live entities match the domain and types** (without a filter: are in the graph): the query is compared with each of them. You get the best `limit` matches, exactly. This takes about 0.1 seconds for 2,500 entities and 0.5 seconds for 10,000 (1,536 dimensions, on a laptop).
+- **More than that:** the vector index offers candidates. It is approximate, and so are its scores, so a better match can be missed, and one very close to `min_similarity` can fall on either side. When too few candidates can be used, the search asks for more, up to 10,000, and then compares the query with every match. An entity that changes during such a search can be missing from that one result.
 - **Limit:** 10,000 at most. A higher `limit` is lowered to that.
-- **An entity that changed and waits for its new embedding** is found by its last one. Its rank then comes from its earlier text, but the filters look at its current version, and that is what you get. An entity that never had an embedding is not found by a vector search.
-- **Time:** the vector search as a whole ends within `NEO4J_TX_TIMEOUT_MS`, and counting and comparing within 15 seconds each. The steps after it, which read relations and compute the hybrid score, have that limit for each of their queries.
-- **When a step fails**, the server logs a warning, and the result can miss matches or be short. It is not cached, so the next search tries again. When the index is needed and cannot answer, the search goes by text instead, which knows the filters but not `min_similarity`.
+- **An entity that changed and waits for its new embedding** is found by its last one. Its rank then comes from its earlier text, but the filters look at its current version, and that is what you get.
+- **An entity that never had an embedding** takes no part in a vector search. When that is so for every matching entity, the search goes by text instead.
+- **An entity that is deleted or changed during the search** is left out of that result, which is then not cached.
+- **Time:** the queries of the vector search share `NEO4J_TX_TIMEOUT_MS` as their time limit in the database, and counting and comparing have at most 15 seconds each. Waiting for a connection comes on top. The steps after it, which read relations and compute the hybrid score, have that limit for each of their queries.
+- **When a step fails or ends late**, the result can miss matches or be short. It is not cached, so the next search tries again. When the index is needed, cannot answer, and nothing else was found, the search goes by text instead, which knows the filters but not `min_similarity`.
 - **Neo4j before 5.18** cannot compare. Only the index is asked, for up to 10,000 candidates, so a filtered search can miss matches, an entity that waits for its embedding is not found, and results are not cached.
 
 **`min_similarity`:** the threshold applies to **Neo4j's normalised cosine score** — `(cosine + 1) / 2`, so 0.5 ≈ unrelated and 1.0 = identical. The default is **0 (disabled)**. Absolute floors are not meaningful on this scale for typical embedding models: measured with qwen3 embeddings, top-20 scores cluster around 0.71–0.90 for relevant *and* irrelevant queries alike, so any floor that blocks junk also blocks real queries. The parameter is retained per-call for power users (an explicit `0` works).
@@ -1201,13 +1203,13 @@ The adaptive search capabilities provide practical benefits:
 
 1. **Query Versatility**: Users don't need to worry about how to phrase questions - the system adapts to different query types automatically
 
-2. **Failure Resilience**: Even when semantic matches aren't available, the system can fall back to alternative methods without user intervention
+2. **Failure Resilience**: When the vector search fails, or no matching entity has an embedding yet, the system searches by text without user intervention
 
 3. **Performance Efficiency**: By intelligently selecting the optimal search method, the system balances performance and relevance for each query
 
 4. **Improved Context Retrieval**: LLM conversations benefit from better context retrieval as the system can find relevant information across complex knowledge graphs
 
-For example, when a user asks "What do you know about machine learning?", the system can retrieve conceptually related entities even if they don't explicitly mention "machine learning" - perhaps entities about neural networks, data science, or specific algorithms. But if semantic search yields insufficient results, the system automatically adjusts its approach to ensure useful information is still returned.
+For example, when a user asks "What do you know about machine learning?", the system can retrieve conceptually related entities even if they don't explicitly mention "machine learning" - perhaps entities about neural networks, data science, or specific algorithms. A semantic search that works and finds nothing above `min_similarity` returns nothing.
 
 ## Integration with Claude Code
 
@@ -1323,7 +1325,7 @@ The MCP server includes built-in diagnostic capabilities to help troubleshoot ve
 
 - **Embedding Verification**: The system checks if entities have valid embeddings and automatically generates them if missing
 - **Vector Index Status**: Verifies that the vector index exists and is in the ONLINE state
-- **Fallback Search**: If the query cannot be embedded, or the vector index query fails, `semantic_search` searches by text instead and logs why. A vector search that works and finds nothing returns an empty list
+- **Fallback Search**: If the query cannot be embedded, the vector search fails, or no matching entity has an embedding, `semantic_search` searches by text instead and logs why. A vector search that works and finds nothing returns an empty list
 - **Detailed Logging**: Comprehensive logging of vector search operations for troubleshooting
 
 ### Debug Tools (when DEBUG=true)
