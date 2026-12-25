@@ -21,15 +21,17 @@ const SIMILARITY_FUNCTIONS: Record<string, string> = {
 };
 
 /**
- * A name can still have several live versions, from before v2.12.0: keep the best.
+ * A name can still have several live versions, from before v2.12.0: keep the best,
+ * and of equals the newest.
  * The aggregation comes before any sort: it lets go of the embeddings, which a sort
  * would keep in memory, 12 KB for each entity.
  */
 const BEST_PER_NAME = `
-  WITH node.name AS name, max([score, elementId(node)]) AS best
+  WITH node.name AS name,
+    max([score, coalesce(node.validFrom, 0), elementId(node)]) AS best
   WITH best ORDER BY best[0] DESC LIMIT $limit
-  MATCH (node) WHERE elementId(node) = best[1]
-  RETURN node {.*, embedding: null} AS properties, best[1] AS nodeId, best[0] AS score
+  MATCH (node) WHERE elementId(node) = best[2]
+  RETURN node {.*, embedding: null} AS properties, best[2] AS nodeId, best[0] AS score
   ORDER BY score DESC`;
 
 /**
@@ -88,8 +90,8 @@ export function searchLimit(limit: number): number {
  * @returns The entities, and whether the search did all of the above, in time. It
  *   cannot before Neo4j 5.18, which has no similarity functions. An empty result is
  *   not complete either while a matching entity has no embedding to compare.
- * @throws When nothing was found and that says nothing: the vector index was needed and
- *   could not answer, or no matching entity has an embedding to compare
+ * @throws When nothing was found and that says nothing: a step failed or ended late, or
+ *   no matching entity has an embedding to compare
  */
 export async function findNearestEntities(
   session: Session,
@@ -127,12 +129,13 @@ export async function findNearestEntities(
     more: Record<string, unknown> = {},
     longest = timeout
   ): Promise<Neo4jRecord[]> => {
-    const left = Math.min(longest, deadline - Date.now());
+    const start = Date.now();
+    const left = Math.min(longest, deadline - start);
     if (left <= 0) {
       throw searchError('Vector search: out of time', 'OutOfTime');
     }
     const result = await session.run(cypher, { ...parameters, ...more }, { timeout: left });
-    if (Date.now() > deadline) {
+    if (Date.now() - start > left) {
       complete = false;
     }
     return result.records;
@@ -248,25 +251,25 @@ export async function findNearestEntities(
     const waiting = fewMatches
       ? null
       : await compare('waiting').catch(without('compare the entities that wait for an embedding'));
-    const offered = new Map<unknown, NearestEntity>();
-    /** What the index offers was read later, so it comes before what waited. */
-    const best = () => {
-      const all = new Map((waiting ?? []).map(entity => [entity.properties['name'], entity]));
-      for (const [name, entity] of offered) {
-        all.set(name, entity);
+    const byName = new Map<unknown, NearestEntity>();
+    const keepBetter = (entity: NearestEntity): void => {
+      const other = byName.get(entity.properties['name']);
+      if (!other || entity.score > other.score) {
+        byName.set(entity.properties['name'], entity);
       }
-      return [...all.values()].sort((a, b) => b.score - a.score).slice(0, limit);
     };
-    let indexError: unknown;
+    const best = () => [...byName.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+    waiting?.forEach(keepBetter);
+
+    const offered = new Set<unknown>();
     for (const candidates of INDEX_STEPS.filter(size => size >= limit)) {
-      try {
-        for (const entity of await askIndex(candidates)) {
-          offered.set(entity.properties['name'], entity);
-        }
-      } catch (error) {
-        without('ask the vector index')(error);
-        indexError = error;
+      const entities = await askIndex(candidates).catch(without('ask the vector index'));
+      if (!entities) {
         break;
+      }
+      for (const entity of entities) {
+        offered.add(entity.properties['name']);
+        keepBetter(entity);
       }
       if (offered.size >= limit) {
         return best();
@@ -278,22 +281,19 @@ export async function findNearestEntities(
       return compared;
     }
     complete = false;
-    const found = best();
-    if (found.length === 0 && indexError) {
-      throw indexError;
-    }
-    logger.warn(`Vector search: found ${found.length} of ${limit}; there may be more matches`);
-    return found;
+    logger.warn(`Vector search: found ${byName.size} of ${limit}; there may be more matches`);
+    return best();
   };
 
   const found = await search();
   if (found.length === 0 && matches !== 0) {
-    const counted = await countUsable().catch(without('count the entities with an embedding'));
-    if (counted && counted.usable < counted.matches) {
+    // Is that an answer, or was there nothing to compare, or no time or way to do it?
+    const counted = complete ? await countUsable() : null;
+    if (!complete || !counted?.usable) {
+      throw searchError('Vector search: nothing found, and not everything compared', 'NoAnswer');
+    }
+    if (counted.usable < counted.matches) {
       complete = false;
-      if (counted.usable === 0) {
-        throw searchError('Vector search: no matching entity has an embedding', 'NoEmbeddings');
-      }
     }
   }
   return { found, complete };

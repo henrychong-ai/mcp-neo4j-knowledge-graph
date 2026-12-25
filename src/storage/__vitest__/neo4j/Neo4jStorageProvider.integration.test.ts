@@ -3,7 +3,7 @@
  * Cypher text; both production data faults (v2.9.0) were in what it did.
  */
 import neo4j from 'neo4j-driver';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   connectLiveDatabase,
@@ -11,6 +11,7 @@ import {
   liveDatabaseEnabled,
   uniqueName,
 } from '../../../__test-utils__/liveDatabase.js';
+import { stubSearchSettings } from '../../../__test-utils__/searchSettings.js';
 import { runRepair } from '../../../cli/repair-relationships.js';
 import { KnowledgeGraphManager } from '../../../KnowledgeGraphManager.js';
 import { handleCreateEntitiesBatch } from '../../../server/handlers/toolHandlers/createEntitiesBatch.js';
@@ -50,7 +51,11 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
     return [a, b];
   };
 
+  // Again before each test, because some of them undo it
+  beforeEach(stubSearchSettings);
+
   beforeAll(async () => {
+    stubSearchSettings();
     db = connectLiveDatabase();
     await new Neo4jSchemaManager(db, liveDatabaseConfig()).initializeSchema(false);
     store = new Neo4jStorageProvider({ config: liveDatabaseConfig(), connectionManager: db });
@@ -59,6 +64,7 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
   afterAll(async () => {
     await db.executeQuery("MATCH (e:Entity) WHERE e.name STARTS WITH 'it-' DETACH DELETE e", {});
     await db.close();
+    vi.unstubAllEnvs();
   });
 
   it('stores an entity and reads it back', async () => {
@@ -761,6 +767,15 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
       ];
       expect(await found()).toEqual(expected);
       await expect.poll(() => found(manyMatches), { timeout: 15_000 }).toEqual(expected);
+      // The index fills a limit of one with the weaker entity. It is displaced, and not by
+      // a comparison with every match, which cannot work here.
+      const first = await nearest({ domain: before, limit: 1 }, cypher =>
+        cypher.includes(' AND node.embedding IS NULL\n')
+          ? cypher
+          : noSimilarity(manyMatches(cypher))
+      );
+      expect(first.found.map(e => e.name)).toEqual([changed]);
+      expect(first.complete).toBe(true);
       const { entities } = await store.semanticSearch('q', {
         queryVector: toward,
         domain: before,
@@ -828,6 +843,22 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
       expect(byText.entities.map(e => e.name).toSorted()).toEqual([twice, `${twice}-z`]);
     });
 
+    it('of live versions with the same score, the newest is returned', async () => {
+      const [equal, equalDomain] = [uniqueName('equal'), uniqueName('equal')];
+      const embedding = { vector: at(0.5), model: 'test', lastUpdated: Date.now() };
+      // Not in the order of their age, and all with the same embedding
+      await db.executeQuery(
+        `UNWIND [2, 3, 1] AS age
+         CREATE (:Entity {id: randomUUID(), name: $equal, entityType: toString(age),
+           domain: $equalDomain, observations: '[]', validFrom: age})`,
+        { equal, equalDomain }
+      );
+      await store.updateEntityEmbedding(equal, embedding);
+
+      const { found } = await nearest({ domain: equalDomain });
+      expect(found.map(e => e.properties['entityType'])).toEqual(['3']);
+    });
+
     it('a search by text returns the newest live version that matches, once', async () => {
       const shared = uniqueName('by-text');
       const [repeated, single] = [`${shared}-a`, `${shared}-b`];
@@ -839,7 +870,9 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
         { repeated, single }
       );
       const found = async (query: string, limit: number) =>
-        (await store.searchNodes(query, { limit })).entities.map(e => [e.name, e.entityType]);
+        (await store.searchNodes(query, { limit })).entities.map(
+          e => [e.name, e.entityType] as const
+        );
 
       expect((await found(shared, 2)).toSorted()).toEqual(
         [
@@ -849,6 +882,17 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
       );
       expect(await found('repeated text', 1)).toHaveLength(1);
       expect(await found(repeated, 0)).toEqual([]);
+
+      // The newest version of a name counts, however many other matches lie before it.
+      const [broad, far] = [uniqueName('broad'), uniqueName('far')];
+      await db.executeQuery(
+        `UNWIND [{name: $far, age: 1}] + [i IN range(1, 1500) | {name: $broad + i, age: 1}]
+           + [{name: $far, age: 2}] AS row
+         CREATE (:Entity {id: randomUUID(), name: row.name, entityType: $broad + '-' + row.age,
+           observations: '[]', validFrom: row.age})`,
+        { broad, far }
+      );
+      expect(new Map(await found(broad, 100)).get(far)).toBe(`${broad}-2`);
     });
 
     it('10,001 live versions of 10,000 names: every name, and little memory', async () => {
@@ -907,10 +951,10 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
           return records.length;
         };
         await expect.poll(candidates, { timeout: 15_000 }).toBe(1);
-        const { found } = await nearest({ indexName: index }, cypher =>
-          noSimilarity(manyMatches(cypher))
-        );
-        expect(found).toEqual([]);
+        // It offers nothing else, and nothing can be compared here: so there is no answer.
+        await expect(
+          nearest({ indexName: index }, cypher => noSimilarity(manyMatches(cypher)))
+        ).rejects.toMatchObject({ code: 'NoAnswer' });
       } finally {
         await db.executeQuery(`DROP INDEX ${index} IF EXISTS`, {});
         await db.executeQuery(`MATCH (n:${label}) DELETE n`, {});

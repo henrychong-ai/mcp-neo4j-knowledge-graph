@@ -794,9 +794,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       // Build the search query. `=~` on a list is null, so each format needs its own
       // test. CASE, because AND does not promise to check the type first.
-      const searchQuery = `
-        MATCH (e:Entity)
-        WHERE (e.name =~ $query OR e.entityType =~ $query OR
+      const isMatch = `
+        (e.name =~ $query OR e.entityType =~ $query OR
           CASE
             WHEN e.observations IS :: STRING NOT NULL
               THEN e.observations =~ $observationQuery
@@ -807,19 +806,25 @@ export class Neo4jStorageProvider implements StorageProvider {
         ${entityTypeFilter}
         ${domainFilter}
         AND e.validTo IS NULL
-        WITH e LIMIT $rows
-        WITH e.name AS name, max([coalesce(e.validFrom, 0), elementId(e)]) AS newest
-        LIMIT $limit
-        MATCH (e) WHERE elementId(e) = newest[1]
-        RETURN e {.*, embedding: null} AS properties
       `;
 
       // One entity per name: a name can still have several live versions, left by
-      // writers from before v2.12.0. The newest that matches is returned.
+      // writers from before v2.12.0. First the names, in a bounded number of rows, then
+      // for each name the newest live version that matches.
+      const searchQuery = `
+        MATCH (e:Entity) WHERE ${isMatch}
+        WITH e LIMIT $rows
+        WITH DISTINCT e.name AS name LIMIT $limit
+        WITH collect(name) AS names
+        MATCH (e:Entity) WHERE e.name IN names AND ${isMatch}
+        WITH e.name AS name, max([coalesce(e.validFrom, 0), elementId(e)]) AS newest
+        MATCH (e:Entity) WHERE elementId(e) = newest[1] AND e.validTo IS NULL
+        RETURN e {.*, embedding: null} AS properties
+      `;
       const result = await this.connectionManager.executeQuery(searchQuery, {
         ...parameters,
         limit: neo4j.int(limit),
-        rows: neo4j.int(limit === 0 ? 0 : limit + MAX_REPEATED_ROWS),
+        rows: neo4j.int(limit + MAX_REPEATED_ROWS),
       });
       const entities = result.records.map(record => this.nodeToEntity(record.get('properties')));
 
@@ -3007,7 +3012,7 @@ export class Neo4jStorageProvider implements StorageProvider {
             step: 'vectorStoreInitialization',
             timestamp: Date.now(),
             status: 'error',
-            error: initError instanceof Error ? initError.message : String(initError),
+            error: errorCode(initError).code,
           });
           // We'll continue but might fail if the vector operations are called
         }
@@ -3059,7 +3064,7 @@ export class Neo4jStorageProvider implements StorageProvider {
             step: 'generateQueryEmbedding',
             timestamp: Date.now(),
             status: 'error',
-            error: embedError instanceof Error ? embedError.message : String(embedError),
+            error: errorCode(embedError).code,
           });
 
           logger.error(
@@ -3106,6 +3111,12 @@ export class Neo4jStorageProvider implements StorageProvider {
               this.txConfig.timeout
             );
             let { complete } = nearest;
+            /** Not when a step failed, it is late, or a write came in between. */
+            const mayCache = () =>
+              useCaching &&
+              complete &&
+              Date.now() <= deadline &&
+              this.searchCache.clears === clearsAtStart;
 
             logger.debug(
               `Neo4jStorageProvider: Direct vector search found ${nearest.found.length} results`
@@ -3203,7 +3214,7 @@ export class Neo4jStorageProvider implements StorageProvider {
                     step: 'hybridReranking',
                     timestamp: Date.now(),
                     status: 'error',
-                    error: error instanceof Error ? error.message : String(error),
+                    error: errorCode(error).code,
                   });
                   // Continue with original vector results on error
                   complete = false;
@@ -3232,8 +3243,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               const result: KnowledgeGraphWithDiagnostics =
                 process.env['DEBUG'] === 'true' ? { ...finalGraph, diagnostics } : finalGraph;
 
-              // Cache it, unless a step failed or a write came in between
-              if (useCaching && complete && this.searchCache.clears === clearsAtStart) {
+              if (mayCache()) {
                 this.searchCache.set(cacheKey, result);
                 logger.debug('Neo4jStorageProvider: Cached semantic search result', {
                   cacheKey,
@@ -3261,8 +3271,7 @@ export class Neo4jStorageProvider implements StorageProvider {
                 result.diagnostics = diagnostics;
               }
 
-              // Cache the empty result, unless a step failed or a write came in between
-              if (useCaching && complete && this.searchCache.clears === clearsAtStart) {
+              if (mayCache()) {
                 this.searchCache.set(cacheKey, result);
               }
 
@@ -3274,7 +3283,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               step: 'vectorSearch',
               timestamp: Date.now(),
               status: 'error',
-              error: error instanceof Error ? error.message : String(error),
+              error: errorCode(error).code,
             });
           } finally {
             await session.close();

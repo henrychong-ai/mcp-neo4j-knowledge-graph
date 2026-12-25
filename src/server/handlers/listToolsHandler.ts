@@ -385,7 +385,7 @@ export async function handleListToolsRequest(): Promise<{ tools: Record<string, 
     {
       name: 'semantic_search',
       description:
-        'Search for entities semantically using vector embeddings and similarity in your knowledge graph. The domain, type and similarity filters are part of the search. An entity that changed and has no new embedding yet is ranked by its earlier text.',
+        'Search for entities semantically using vector embeddings and similarity in your knowledge graph. The domain, type and similarity filters are part of the search. An entity that changed and has no new embedding yet is found by its earlier text.',
       inputSchema: {
         type: 'object',
         properties: {

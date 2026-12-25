@@ -2,7 +2,9 @@
  * Which steps a vector search takes, and what it returns, over a stand-in for the
  * database. The Cypher itself runs in Neo4jStorageProvider.integration.test.ts.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { stubSearchSettings } from '../../../__test-utils__/searchSettings.js';
 
 import { KnowledgeGraphManager } from '../../../KnowledgeGraphManager.js';
 import { Neo4jStorageProvider } from '../../neo4j/Neo4jStorageProvider.js';
@@ -13,6 +15,8 @@ interface Node {
   /** Similarity of its embedding to the query; null when it has none. */
   score: number | null;
   id: string;
+  /** Unlike an id, Neo4j can use it again. */
+  nodeId: string;
   entityType: string;
   domain: string | null;
   validFrom: number;
@@ -45,6 +49,7 @@ describe('vector search', () => {
       name,
       score,
       id,
+      nodeId: `node-${id}`,
       entityType: 'note',
       domain: null,
       validFrom: 1,
@@ -67,11 +72,13 @@ describe('vector search', () => {
       (!query.includes('$entityTypes') ||
         (parameters.entityTypes as string[]).includes(node.entityType));
     /** What both the comparison and the index query do with their scored nodes. */
+    const { minScore } = parameters;
     const answer = (scored: { node: Node; score: number | null }[]) => {
       const byName = new Map<string, { node: Node; score: number }>();
       const near = scored
         .flatMap(({ node, score }) => (score === null ? [] : [{ node, score }]))
-        .filter(({ node, score }) => isMatch(node) && score >= (parameters.minScore as number))
+        .filter(({ node }) => isMatch(node))
+        .filter(({ score }) => !query.includes('score >= $minScore') || score >= Number(minScore))
         .sort((x, y) => y.score - x.score);
       for (const hit of near) {
         if (!byName.has(hit.node.name)) byName.set(hit.node.name, hit);
@@ -79,7 +86,9 @@ describe('vector search', () => {
       return {
         records: [...byName.values()]
           .slice(0, Number(parameters.limit))
-          .map(({ node, score }) => record({ properties: { ...node }, nodeId: node.id, score })),
+          .map(({ node, score }) =>
+            record({ properties: { ...node }, nodeId: node.nodeId, score })
+          ),
       };
     };
 
@@ -162,30 +171,34 @@ describe('vector search', () => {
       }
     }
     const live = nodes.filter(node => node.validTo === null);
-    let found: Node[] = [];
     if (query.includes('$observationQuery')) {
       steps.push(`text ${Number(parameters.limit)}`);
-      const newest = new Map<string, Node>();
-      for (const node of live.slice(0, Number(parameters.rows))) {
-        const other = newest.get(node.name);
-        if (!other || node.validFrom > other.validFrom) newest.set(node.name, node);
-      }
-      return {
-        records: [...newest.values()]
-          .slice(0, Number(parameters.limit))
-          .map(node => record({ properties: node })),
-      };
+      const matching = live.filter(
+        node =>
+          (!query.includes('e.domain IS NULL') || node.domain === null) &&
+          (!query.includes('e.domain = $domain') || node.domain === parameters.domain) &&
+          (!query.includes('e.entityType IN $entityTypes') ||
+            (parameters.entityTypes as string[]).includes(node.entityType))
+      );
+      const rows = matching.slice(0, Number(parameters.rows));
+      const names = [...new Set(rows.map(node => node.name))].slice(0, Number(parameters.limit));
+      const newest = names.map(
+        name =>
+          matching
+            .filter(node => node.name === name)
+            .toSorted((x, y) => y.validFrom - x.validFrom)[0]
+      );
+      return { records: newest.map(node => record({ properties: node })) };
     }
     if (query.includes('elementId(e) IN $nodeIds')) {
       return {
         records: live
-          .filter(({ id }) => (parameters.nodeIds as string[]).includes(id))
-          .map(({ id }) => record({ nodeId: id, id })),
+          .filter(({ nodeId }) => (parameters.nodeIds as string[]).includes(nodeId))
+          .map(({ nodeId, id }) => record({ nodeId, id })),
       };
     }
-    if (query.includes('RETURN e') && query.includes('e.name IN $names')) {
-      found = live.filter(node => (parameters.names as string[]).includes(node.name));
-    }
+    const opened = query.includes('RETURN e') && query.includes('e.name IN $names');
+    const found = live.filter(node => opened && (parameters.names as string[]).includes(node.name));
     return { records: found.map(node => record({ e: { properties: node } })) };
   };
 
@@ -208,7 +221,12 @@ describe('vector search', () => {
       ...more,
     });
 
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   beforeEach(() => {
+    stubSearchSettings();
     nodes = [];
     steps = [];
     queries = [];
@@ -320,10 +338,10 @@ describe('vector search', () => {
       expect(await search({ domain: 'large' })).toHaveLength(10);
       expect(steps).toEqual([...capped, 'compare']);
 
-      // When that is not possible, the search still ends.
+      // When that is not possible, nothing is known, and a search by text has to do.
       database.canCompare = false;
-      expect(await search({ domain: 'large' })).toEqual([]);
-      expect(steps.filter(step => step.startsWith('text'))).toEqual([]);
+      expect(await search({ domain: 'large' })).toHaveLength(10);
+      expect(steps.at(-1)).toBe('text 10');
     });
 
     it('uses only entities that the index offers, whatever else is in it', async () => {
@@ -379,9 +397,11 @@ describe('vector search', () => {
     it.each([
       ['in time', 1000, 5000, true],
       ['after the time limit', 14_000, 70_000, false],
+      ['after the limit of its steps', 16_000, 48_000, false],
     ])('a result %s is complete or not', async (_label, each, elapsed, complete) => {
       addMany(400, 0.9, { domain: 'other' });
-      addMany(10_001, 0.5, { domain: 'large' });
+      // The third case takes three steps, and stays within the time limit as a whole
+      addMany(each > 15_000 ? 20 : 10_001, 0.5, { domain: 'large' });
       let now = 1_000_000;
       const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
       try {
@@ -441,6 +461,22 @@ describe('vector search', () => {
       }
       expect(getEntityRelations).toHaveBeenCalledTimes(1);
     });
+
+    it('does not keep a result that is late after the vector search', async () => {
+      add('a', 0.9);
+      let now = 1_000_000;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      database.beforeRelations = () => {
+        now += 61_000;
+      };
+      try {
+        expect(await names({ useCache: true })).toEqual(['a']);
+        expect(await names({ useCache: true })).toEqual(['a']);
+      } finally {
+        clock.mockRestore();
+      }
+      expect(steps).toEqual(['count', 'compare', 'count', 'compare']);
+    });
   });
 
   describe('limit', () => {
@@ -485,13 +521,15 @@ describe('vector search', () => {
       add('a', 0.9);
       database.canCompare = false;
       expect(await names(cached)).toEqual(['a']);
-      expect(await names({ ...cached, domain: 'absent' })).toEqual([]);
+      // Nothing near enough was found, but not everything was compared.
+      expect(await names({ ...cached, minSimilarity: 0.95 })).toEqual(['a']);
+      expect(steps.at(-1)).toBe('text 10');
 
       database.canCompare = true;
       steps = [];
-      await search(cached);
-      await search({ ...cached, domain: 'absent' });
-      expect(steps).toEqual(['count', 'compare', 'count', 'compare']);
+      expect(await names(cached)).toEqual(['a']);
+      expect(await names({ ...cached, minSimilarity: 0.95 })).toEqual([]);
+      expect(steps).toEqual(['count', 'compare', 'count', 'compare', 'count usable']);
     });
 
     it('keeps no result without its hybrid scores', async () => {
@@ -522,7 +560,7 @@ describe('vector search', () => {
       add('embedded', 0.9);
       add('new', null, { domain: 'new' });
       const options = { ...cached, domain: 'new' };
-      expect(await names(options)).toEqual(['embedded', 'new']);
+      expect(await names(options)).toEqual(['new']);
       expect(steps).toEqual(['count', 'compare', 'count usable', 'text 10']);
       Object.assign(nodes[1] ?? {}, { score: 0.8 });
       expect(await names(options)).toEqual(['new']);
@@ -587,6 +625,20 @@ describe('vector search', () => {
     expect(log).not.toMatch(/Secret|terminated/);
   });
 
+  it('shows the code of an error, and none of its text, in the diagnostics', async () => {
+    vi.stubEnv('DEBUG', 'true');
+    add('a', 0.9);
+    const failing = (parts: Values) => Object.assign(database, parts);
+    failing({ canReadRelations: false });
+    const hybrid = await store.semanticSearch('q', { queryVector: [1, 2, 3], useCache: false });
+    failing({ canCompare: false, canAskIndex: 0 });
+    const vector = await store.semanticSearch('q', { queryVector: [1, 2, 3], useCache: false });
+
+    const shown = JSON.stringify([hybrid.diagnostics, vector.diagnostics]);
+    expect(shown.match(/"error":"[^"]*"/g)).toEqual(['"error":"Error"', '"error":"NoAnswer"']);
+    expect(shown).not.toMatch(/Secret|terminated/);
+  });
+
   describe('a write during the search', () => {
     it('leaves out an entity that was deleted or replaced, and does not keep the rest', async () => {
       add('deleted', 0.9);
@@ -604,7 +656,19 @@ describe('vector search', () => {
       expect(await names({ useCache: true })).toEqual(['kept', 'replaced']);
     });
 
-    it('takes the version of the index over the one that waited', async () => {
+    it('leaves out an entity whose element id another one has taken over', async () => {
+      add('kept', 0.9);
+      add('deleted', 0.8);
+      const { nodeId } = nodes[1] ?? { nodeId: '' };
+      database.beforeRelations = () => {
+        nodes = nodes.filter(node => node.name === 'kept');
+        add('created', 0.1, { nodeId, id: 'another' });
+      };
+
+      expect(await names({ minSimilarity: 0.5 })).toEqual(['kept']);
+    });
+
+    it('leaves out a version that waited and was replaced before the index was asked', async () => {
       addMany(10_001, 0.5);
       add('changed', null, { validFrom: 5 });
       add('changed', 0.99, { validTo: 5 });
@@ -619,7 +683,8 @@ describe('vector search', () => {
         getSession: async () => ({ run: changing, close: async () => {} }),
       });
 
-      const [first] = await search();
+      expect(await names({ useCache: true, limit: 2 })).toHaveLength(1);
+      const [first] = await search({ useCache: true, limit: 2 });
       expect(first).toMatchObject({ name: 'changed', validFrom: 9 });
     });
   });
@@ -676,6 +741,20 @@ describe('vector search', () => {
       expect((await names({ limit: 3 }))[0]).toBe('better');
     });
 
+    it('of two live versions the better counts, though only the other has an embedding', async () => {
+      addMany(10_001, 0.5);
+      add('twice', null, { entityType: 'waiting' });
+      add('twice', 0.99, { validTo: 5 });
+      add('twice', 0.6, { entityType: 'embedded' });
+      add('other', 0.95);
+
+      const found = await search({ limit: 2 });
+      expect(found.map(e => [e.name, e.entityType])).toEqual([
+        ['twice', 'waiting'],
+        ['other', 'note'],
+      ]);
+    });
+
     it('a name with several live versions is returned once, as the version that matched', async () => {
       add('twice', 0.8, { entityType: 'first' });
       add('twice', 0.9, { entityType: 'second' });
@@ -703,6 +782,12 @@ describe('vector search', () => {
       ]);
       expect(steps).toEqual(['text 3']);
 
+      // Its newest version, also when that is beyond the rows that names are taken from
+      nodes = [];
+      add('twice', 0, { entityType: 'old' });
+      addMany(1500, 0);
+      add('twice', 0, { entityType: 'new', validFrom: 2 });
+      expect((await store.searchNodes('q', { limit: 1 })).entities[0]?.entityType).toBe('new');
       steps = [];
       expect((await store.searchNodes('q', { limit: 1 })).entities).toHaveLength(1);
       expect(steps).toEqual(['text 1']);
