@@ -18,7 +18,7 @@ import type { Neo4jConnectionManager } from '../../neo4j/Neo4jConnectionManager.
 import { Neo4jSchemaManager } from '../../neo4j/Neo4jSchemaManager.js';
 import { Neo4jStorageProvider } from '../../neo4j/Neo4jStorageProvider.js';
 import { Neo4jVectorStore } from '../../neo4j/Neo4jVectorStore.js';
-import { findNearestEntities } from '../../neo4j/nearestEntities.js';
+import { findNearestEntities, type NearestEntitiesQuery } from '../../neo4j/nearestEntities.js';
 
 describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', () => {
   let db: Neo4jConnectionManager;
@@ -665,30 +665,128 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
       expect(hybrid.toSorted()).toEqual([...expected].toSorted());
     });
 
-    it('scores a filtered search as the index does', async () => {
-      const query = { vector: toward, limit: 10, domain };
+    /** Runs the search with some of its queries changed on their way to the database. */
+    const nearest = async (
+      query: Partial<NearestEntitiesQuery>,
+      change: (cypher: string) => string = cypher => cypher
+    ) => {
       const session = await db.getSession();
+      const run = (cypher: string, ...rest: unknown[]) =>
+        session.run(change(cypher), ...(rest as []));
       try {
-        const [best] = await findNearestEntities(session, query, 10_000);
-        expect(best).toMatchObject({ name: a, entityType: type });
-        expect(best?.score).toBeCloseTo(0.7, 1);
-        await expect
-          .poll(
-            async () => {
-              const { records } = await session.run(
-                `CALL db.index.vector.queryNodes('entity_embeddings', 500, $vector)
-                 YIELD node, score WHERE node.name = $a RETURN score`,
-                { vector: toward, a }
-              );
-              return Math.abs((records[0]?.get('score') ?? 9) - (best?.score ?? 0));
-            },
-            { timeout: 15_000 }
-          )
-          .toBeLessThan(0.02);
+        const indexName = liveDatabaseConfig().vectorIndexName;
+        const { found, complete } = await findNearestEntities(
+          { run } as never,
+          { vector: toward, limit: 10, indexName, ...query },
+          30_000
+        );
+        return { complete, found: found.map(e => ({ ...e, name: e.properties['name'] })) };
       } finally {
         await session.close();
       }
+    };
+    /** As on a graph with more than 10,000 matching entities. */
+    const manyMatches = (cypher: string) =>
+      cypher.replace('RETURN count(node) AS matches', 'RETURN 10001 AS matches LIMIT 1');
+    /** As on a Neo4j before 5.18. */
+    const noSimilarity = (cypher: string) =>
+      cypher.replaceAll('vector.similarity.', 'vector.no_such_function.');
+
+    it.each([
+      ['no filter', {}],
+      ['a domain', { domain }],
+      ['entity types and a minimum', { entityTypes: [type, rareType], minSimilarity: 0.62 }],
+    ])(
+      'the index gives what comparing gives, with the same scores: %s',
+      async (_label, filter) => {
+        const compared = await nearest(filter);
+        expect(compared.complete).toBe(true);
+        expect(compared.found.length).toBeGreaterThan(0);
+        expect(compared.found.every(e => e.properties['embedding'] === null)).toBe(true);
+        const all = await nearest({ ...filter, limit: 1000 });
+        const exact = new Map(all.found.map(e => [e.name, e.score]));
+
+        // The index takes in new embeddings a moment after the write.
+        const onlyIndex = (cypher: string) => noSimilarity(manyMatches(cypher));
+        await expect
+          .poll(async () => (await nearest(filter, onlyIndex)).found.length, { timeout: 15_000 })
+          .toBe(compared.found.length);
+        for (const [change, isComplete] of [
+          [manyMatches, true],
+          [noSimilarity, false],
+        ] as const) {
+          const { found, complete } = await nearest(filter, change);
+          expect(complete).toBe(isComplete);
+          expect(found).toHaveLength(compared.found.length);
+          // The index rounds its vectors, so its scores differ a little.
+          const differences = found.map(e => Math.abs(e.score - (exact.get(e.name) ?? 9)));
+          expect(Math.max(...differences)).toBeLessThan(0.02);
+        }
+      },
+      30_000
+    );
+
+    it('an entity that waits for its embedding is found by its last one', async () => {
+      const [changed, second, fresh] = ['changed', 'second', 'fresh'].map(uniqueName);
+      const [before, after] = [uniqueName('before'), uniqueName('after')];
+      await store.createEntities(
+        [changed, second, fresh].map(name => ({
+          name,
+          entityType: 'note',
+          observations: ['old'],
+          domain: before,
+        }))
+      );
+      const embed = (name: string, cosine: number) =>
+        store.updateEntityEmbedding(name, {
+          vector: at(cosine),
+          model: 'test',
+          lastUpdated: Date.now(),
+        });
+      await embed(changed, 0.99);
+      await embed(second, 0.4);
+      // Its next version gets an embedding, and the two after that wait for one.
+      await store.addObservations([{ entityName: changed, contents: ['new'] }]);
+      await embed(changed, 0.6);
+      await store.addObservations([{ entityName: changed, contents: ['newer'] }]);
+      await store.addObservations([{ entityName: changed, contents: ['newest'] }]);
+      expect(await store.getEntityEmbedding(changed)).toBeNull();
+
+      const found = async (change?: (cypher: string) => string) =>
+        (await nearest({ domain: before }, change)).found.map(e => [e.name, e.score.toFixed(1)]);
+      const expected = [
+        [changed, '0.8'],
+        [second, '0.7'],
+      ];
+      expect(await found()).toEqual(expected);
+      await expect.poll(() => found(manyMatches), { timeout: 15_000 }).toEqual(expected);
+      const { entities } = await store.semanticSearch('q', {
+        queryVector: toward,
+        domain: before,
+        limit: 1,
+      });
+      expect(entities.map(e => e.observations)).toEqual([['old', 'new', 'newer', 'newest']]);
+
+      // Its live version decides which filters it passes.
+      await store.updateEntitiesBatch([{ name: changed, domain: after }]);
+      expect(await search({ domain: before })).toEqual([second]);
+      expect(await search({ domain: after })).toEqual([changed]);
+      await store.deleteEntities([changed]);
+      expect(await search({ domain: after })).toEqual([]);
     }, 30_000);
+
+    it('an empty result is kept, and not replaced by a search by text', async () => {
+      const options = { queryVector: toward, domain, minSimilarity: 0.99 };
+      const byText = vi.spyOn(store, 'searchNodes');
+      const inDatabase = vi.spyOn(db, 'getSession');
+      expect((await store.semanticSearch(tag, options)).entities).toEqual([]);
+      const sessions = inDatabase.mock.calls.length;
+      expect((await store.semanticSearch(tag, options)).entities).toEqual([]);
+      expect(inDatabase.mock.calls.length).toBe(sessions);
+      expect(byText).not.toHaveBeenCalled();
+      byText.mockRestore();
+      inDatabase.mockRestore();
+    });
 
     it('skips embeddings the similarity functions refuse', async () => {
       const [good, zero, short] = ['good', 'zero', 'short'].map(uniqueName);

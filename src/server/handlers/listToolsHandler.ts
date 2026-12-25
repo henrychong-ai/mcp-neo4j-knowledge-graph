@@ -385,7 +385,7 @@ export async function handleListToolsRequest(): Promise<{ tools: Record<string, 
     {
       name: 'semantic_search',
       description:
-        'Search for entities semantically using vector embeddings and similarity in your knowledge graph',
+        'Search for entities semantically using vector embeddings and similarity in your knowledge graph. The domain, type and similarity filters are part of the search. An entity that changed and has no new embedding yet is ranked by its earlier text.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -396,7 +396,7 @@ export async function handleListToolsRequest(): Promise<{ tools: Record<string, 
           limit: {
             type: 'number',
             description:
-              'Maximum number of results to return (default: 10; when a reranker is configured, default: 5, reranked best-first)',
+              'Maximum number of results to return (default: 10; when a reranker is configured, default: 5, reranked best-first; maximum: 10000)',
           },
           min_similarity: {
             type: 'number',
@@ -406,7 +406,7 @@ export async function handleListToolsRequest(): Promise<{ tools: Record<string, 
           entity_types: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Filter results by entity types',
+            description: 'Return only entities of these types',
           },
           hybrid_search: {
             type: 'boolean',
@@ -419,7 +419,7 @@ export async function handleListToolsRequest(): Promise<{ tools: Record<string, 
           },
           domain: {
             type: 'string',
-            description: 'Filter results by domain (user-defined string)',
+            description: 'Return only entities of this domain (user-defined string)',
           },
           include_null_domain: {
             type: 'boolean',

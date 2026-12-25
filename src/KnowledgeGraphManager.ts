@@ -9,6 +9,7 @@ import {
   RESTRUCTURE_HINT,
 } from './maintenance/EntitySizeService.js';
 import type { RerankerService } from './retrieval/RerankerService.js';
+import { MAX_SEARCH_LIMIT } from './storage/neo4j/nearestEntities.js';
 import type { EntitySizeScanRow, StorageProvider } from './storage/StorageProvider.js';
 import {
   VectorStoreFactory,
@@ -706,6 +707,10 @@ export class KnowledgeGraphManager {
 
     // Check if semantic search is requested
     if (options.semanticSearch || options.hybridSearch) {
+      // One maximum, also for the keyword search that a failed one falls back to
+      if (options.limit !== undefined && options.limit > MAX_SEARCH_LIMIT) {
+        options = { ...options, limit: MAX_SEARCH_LIMIT };
+      }
       // Check if we have a storage provider with semanticSearch method
       if (this.storageProvider && hasSemanticSearch(this.storageProvider)) {
         try {
@@ -847,9 +852,8 @@ export class KnowledgeGraphManager {
   /**
    * Trim an ordered entity list to `returnCount` and rebuild the result around it.
    *
-   * Recall order is meaningful as of v2.7.0: Neo4jStorageProvider.semanticSearch reorders
-   * hydrated entities to match the ranked name list, so slicing recall preserves the
-   * vector/hybrid ranking. Relations are filtered to the surviving entities and `total`
+   * Recall order is meaningful as of v2.7.0: Neo4jStorageProvider.semanticSearch returns
+   * entities in ranked order, so slicing recall preserves the vector/hybrid ranking. Relations are filtered to the surviving entities and `total`
    * reflects the returned entity count so it can't overstate the trimmed result.
    *
    * @param recall - The recall result whose non-entity fields are preserved

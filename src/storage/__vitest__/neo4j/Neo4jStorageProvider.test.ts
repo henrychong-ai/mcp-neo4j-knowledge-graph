@@ -890,21 +890,23 @@ describe('Neo4jStorageProvider', () => {
 
     const vectorRecord = (name: string, score: number) => ({
       get: (key: string) => {
-        if (key === 'name') return name;
-        if (key === 'entityType') return 'test';
+        if (key === 'properties') return { name, entityType: 'test', observations: '[]' };
         if (key === 'score') return score;
-        if (key === 'matches') return true;
         return null;
       },
     });
 
-    /** Session whose run() answers the direct queryNodes Cypher with ranked records */
+    /** Session whose run() answers a vector search with ranked records */
     const mockSessionWithVectorResults = (records: ReturnType<typeof vectorRecord>[]) => {
-      const run = vi.fn().mockImplementation((query: string) => {
-        if (typeof query === 'string' && query.includes('db.index.vector.queryNodes')) {
-          return Promise.resolve({ records });
+      const indexConfig = { 'vector.similarity_function': 'COSINE', 'vector.dimensions': 3 };
+      const run = vi.fn().mockImplementation(async (query: string) => {
+        if (query.includes('RETURN count(node)')) {
+          return { records: [{ get: () => records.length }] };
         }
-        return Promise.resolve({ records: [] });
+        if (query.includes('SHOW VECTOR INDEXES')) {
+          return { records: [{ get: () => ({ indexConfig }) }] };
+        }
+        return { records: query.includes('vector.similarity.cosine') ? records : [] };
       });
       vi.spyOn(storageProvider.getConnectionManager(), 'getSession').mockResolvedValue({
         run,
@@ -913,57 +915,13 @@ describe('Neo4jStorageProvider', () => {
       return run;
     };
 
-    describe('reorderEntitiesByRank', () => {
-      const reorder = (graph: KnowledgeGraph, rankedNames: string[]): KnowledgeGraph =>
-        (
-          storageProvider as unknown as {
-            reorderEntitiesByRank: (graph: KnowledgeGraph, rankedNames: string[]) => KnowledgeGraph;
-          }
-        ).reorderEntitiesByRank(graph, rankedNames);
-
-      it('reorders shuffled entities to match the ranked name list', () => {
-        const graph: KnowledgeGraph = {
-          entities: [makeEntity('b'), makeEntity('c'), makeEntity('a')],
-          relations: [],
-        };
-
-        const result = reorder(graph, ['a', 'b', 'c']);
-
-        expect(result.entities.map(e => e.name)).toEqual(['a', 'b', 'c']);
-      });
-
-      it('places entities missing from the ranked list last, preserving relative order', () => {
-        const graph: KnowledgeGraph = {
-          entities: [makeEntity('x'), makeEntity('b'), makeEntity('y'), makeEntity('a')],
-          relations: [],
-        };
-
-        const result = reorder(graph, ['a', 'b']);
-
-        expect(result.entities.map(e => e.name)).toEqual(['a', 'b', 'x', 'y']);
-      });
-
-      it('does not mutate the input graph', () => {
-        const graph: KnowledgeGraph = {
-          entities: [makeEntity('b'), makeEntity('a')],
-          relations: [],
-        };
-
-        reorder(graph, ['a', 'b']);
-
-        expect(graph.entities.map(e => e.name)).toEqual(['b', 'a']);
-      });
-    });
-
-    it('returns entities in vector-rank order when openNodes hydrates them shuffled (vector path)', async () => {
+    it('returns entities in vector-rank order whatever the order of openNodes (vector path)', async () => {
       mockSessionWithVectorResults([
         vectorRecord('c', 0.99),
         vectorRecord('a', 0.8),
         vectorRecord('b', 0.7),
       ]);
-      vi.spyOn(storageProvider, 'getEntity').mockImplementation(async name => makeEntity(name));
       const openNodesSpy = vi.spyOn(storageProvider, 'openNodes').mockResolvedValue({
-        // Hydration returns the entities shuffled relative to the ranked list
         entities: [makeEntity('a'), makeEntity('b'), makeEntity('c')],
         relations: [],
       });
@@ -978,13 +936,12 @@ describe('Neo4jStorageProvider', () => {
       expect(result.entities.map(e => e.name)).toEqual(['c', 'a', 'b']);
     });
 
-    it('caches the ordered result (reorder happens before searchCache.set)', async () => {
+    it('caches the ordered result', async () => {
       mockSessionWithVectorResults([
         vectorRecord('c', 0.99),
         vectorRecord('a', 0.8),
         vectorRecord('b', 0.7),
       ]);
-      vi.spyOn(storageProvider, 'getEntity').mockImplementation(async name => makeEntity(name));
       const openNodesSpy = vi.spyOn(storageProvider, 'openNodes').mockResolvedValue({
         entities: [makeEntity('a'), makeEntity('b'), makeEntity('c')],
         relations: [],
@@ -1036,7 +993,6 @@ describe('Neo4jStorageProvider', () => {
 
       const result = await storageProvider.semanticSearch('nothing similar', {
         queryVector: [0.1, 0.2, 0.3],
-        useCache: false,
       });
 
       expect(result.entities).toEqual([]);
@@ -1089,10 +1045,10 @@ describe('Neo4jStorageProvider', () => {
           }
         ).generateCacheKey(query, options);
 
-      // Cache key parts: query:limit:minSimilarity:...
-      expect(generateCacheKey('q', {}).split(':')[2]).toBe('0');
-      expect(generateCacheKey('q', { minSimilarity: 0 }).split(':')[2]).toBe('0');
-      expect(generateCacheKey('q', { minSimilarity: 0.4 }).split(':')[2]).toBe('0.4');
+      // Cache key parts: query, limit, minSimilarity, ...
+      expect(JSON.parse(generateCacheKey('q', {}))[2]).toBe('0');
+      expect(JSON.parse(generateCacheKey('q', { minSimilarity: 0 }))[2]).toBe('0');
+      expect(JSON.parse(generateCacheKey('q', { minSimilarity: 0.4 }))[2]).toBe('0.4');
       // undefined and explicit 0 now produce the same key (both mean "no floor")
       expect(generateCacheKey('q', {})).toBe(generateCacheKey('q', { minSimilarity: 0 }));
     });
@@ -1105,9 +1061,9 @@ describe('Neo4jStorageProvider', () => {
           }
         ).generateCacheKey(query, options);
 
-      // Cache key parts: query:limit:...
-      expect(generateCacheKey('q', {}).split(':')[1]).toBe('10');
-      expect(generateCacheKey('q', { limit: 0 }).split(':')[1]).toBe('0');
+      // Cache key parts: query, limit, ...
+      expect(JSON.parse(generateCacheKey('q', {}))[1]).toBe('10');
+      expect(JSON.parse(generateCacheKey('q', { limit: 0 }))[1]).toBe('0');
     });
 
     it('includes includeNullDomain in the cache key (null-domain vs all-domain results never alias)', () => {

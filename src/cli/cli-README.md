@@ -157,11 +157,11 @@ This MCP server implements vector search using Neo4j's built-in vector index cap
 
 #### Vector Search Query Structure
 
-A search without a filter uses Neo4j's `db.index.vector.queryNodes` procedure. This is a simplified form; the full search is in `src/storage/neo4j/nearestEntities.ts`:
+Up to 10,000 live entities that match the filters are compared with the query one by one (Neo4j 5.18+). Above that, or before 5.18, the search uses Neo4j's `db.index.vector.queryNodes` procedure. This is a simplified form; the full search is in `src/storage/neo4j/nearestEntities.ts`:
 
 ```cypher
 CALL db.index.vector.queryNodes(
-  'entity_embeddings',  // Index name
+  'entity_embeddings',  // Index name (NEO4J_VECTOR_INDEX)
   $candidates,          // Number of nodes to look at, past versions included
   $embedding            // Query vector
 )

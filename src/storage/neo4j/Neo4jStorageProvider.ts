@@ -24,7 +24,7 @@ import { type Neo4jConfig, type Neo4jConfigInput, resolveNeo4jConfig } from './N
 import { Neo4jConnectionManager } from './Neo4jConnectionManager.js';
 import { Neo4jSchemaManager } from './Neo4jSchemaManager.js';
 import { Neo4jVectorStore } from './Neo4jVectorStore.js';
-import { findNearestEntities, type NearestEntity } from './nearestEntities.js';
+import { findNearestEntities, searchLimit } from './nearestEntities.js';
 
 /** Create first versions of new entities, one row per entity. */
 const CREATE_ENTITIES_QUERY = `
@@ -357,7 +357,8 @@ export class Neo4jStorageProvider implements StorageProvider {
         // Guard against undefined entities/relations
         const entityCount = Array.isArray(graph.entities) ? graph.entities.length : 0;
         const relationCount = Array.isArray(graph.relations) ? graph.relations.length : 0;
-        return entityCount + relationCount;
+        // The cache refuses a size of 0, which an empty result would have
+        return Math.max(1, entityCount + relationCount);
       },
     });
     logger.debug('Neo4jStorageProvider: Search result cache initialized', {
@@ -402,54 +403,19 @@ export class Neo4jStorageProvider implements StorageProvider {
       query,
       String(options.limit ?? 10),
       String(options.minSimilarity ?? 0),
-      entityTypes.join(','),
+      entityTypes,
       String(options.hybridSearch || false),
       String(options.semanticWeight || 0.6),
       String(options.enableHybridRetrieval !== false),
       hybridConfigKey,
       vectorKey,
-      options.domain || 'all',
+      options.domain || null,
       // includeNullDomain changes the Cypher filter (`AND node.domain IS NULL`) —
       // omitting it from the key aliased null-domain and all-domain results.
       String(options.includeNullDomain ?? false),
     ];
-    return parts.join(':');
-  }
-
-  /**
-   * Reorder a graph's entities to match a ranked name list.
-   *
-   * openNodes() hydration does not guarantee result order, so the ranked
-   * ordering produced by vector/hybrid search must be re-applied before the
-   * graph is cached or returned — callers (KnowledgeGraphManager.maybeRerank)
-   * rely on recall order being meaningful. Entities whose name is missing
-   * from the ranked list are placed last, preserving their relative order
-   * (Array.prototype.sort is stable).
-   */
-  private reorderEntitiesByRank(graph: KnowledgeGraph, rankedNames: string[]): KnowledgeGraph {
-    const rankIndex = new Map(rankedNames.map((name, index) => [name, index]));
-    const entities = [...graph.entities].sort(
-      (a, b) =>
-        (rankIndex.get(a.name) ?? Number.MAX_SAFE_INTEGER) -
-        (rankIndex.get(b.name) ?? Number.MAX_SAFE_INTEGER)
-    );
-    return { ...graph, entities };
-  }
-
-  /**
-   * Keep one entity per name. A name can still have several live versions, left by
-   * writers from before v2.12.0, and openNodes() returns them all: keep the one the
-   * search matched, or the first when a write has replaced it since.
-   */
-  private keepMatchedVersions(graph: KnowledgeGraph, matched: NearestEntity[]): KnowledgeGraph {
-    const matchedIds = new Map(matched.map(({ name, id }) => [name, id]));
-    const byName = new Map<string, ExtendedEntity>();
-    for (const entity of graph.entities as ExtendedEntity[]) {
-      if (!byName.has(entity.name) || entity.id === matchedIds.get(entity.name)) {
-        byName.set(entity.name, entity);
-      }
-    }
-    return { ...graph, entities: [...byName.values()], total: byName.size };
+    // JSON, so that no value can read as another field, or as "not given"
+    return JSON.stringify(parts);
   }
 
   /**
@@ -2892,20 +2858,13 @@ export class Neo4jStorageProvider implements StorageProvider {
       const session = await this.connectionManager.getSession();
 
       try {
-        const nearest = await findNearestEntities(
+        const { found } = await findNearestEntities(
           session,
-          { vector: queryVector, limit: Math.floor(limit) },
+          { vector: queryVector, limit, indexName: this.config.vectorIndexName },
           this.txConfig.timeout
         );
-        logger.debug(`Neo4jStorageProvider: Direct vector search found ${nearest.length} results`);
-
-        const entities = await Promise.all(
-          nearest.map(async ({ name, score }) => {
-            const entity = await this.getEntity(name);
-            return entity ? { ...entity, score } : null;
-          })
-        );
-        return entities.filter(Boolean);
+        logger.debug(`Neo4jStorageProvider: Direct vector search found ${found.length} results`);
+        return found.map(({ properties, score }) => ({ ...this.nodeToEntity(properties), score }));
       } finally {
         await session.close();
       }
@@ -2929,6 +2888,13 @@ export class Neo4jStorageProvider implements StorageProvider {
     const endTimer = metrics.startQueryTimer('semanticSearch');
 
     try {
+      // ?? (not ||) so an explicit limit of 0 stays 0 instead of widening to 10
+      const limit = searchLimit(options.limit ?? 10);
+      if (limit === 0) {
+        return { entities: [], relations: [], total: 0 };
+      }
+      options = { ...options, limit };
+
       // Check if caching is enabled (default: true)
       const useCaching = options.useCache !== false;
 
@@ -3083,8 +3049,6 @@ export class Neo4jStorageProvider implements StorageProvider {
           method: 'vectorOnly',
         });
 
-        // ?? (not ||) so an explicit limit of 0 stays 0 instead of widening to 10
-        const searchLimit = Math.floor(options.limit ?? 10);
         // Default 0 (no similarity floor) — `??` so an explicit 0 is honoured
         const minSimilarity = options.minSimilarity ?? 0;
 
@@ -3092,7 +3056,7 @@ export class Neo4jStorageProvider implements StorageProvider {
           step: 'vectorSearch',
           timestamp: Date.now(),
           status: 'started',
-          limit: searchLimit,
+          limit,
           minSimilarity,
         });
 
@@ -3100,11 +3064,13 @@ export class Neo4jStorageProvider implements StorageProvider {
           const session = await this.connectionManager.getSession();
 
           try {
+            const deadline = Date.now() + this.txConfig.timeout;
             const nearest = await findNearestEntities(
               session,
               {
                 vector: options.queryVector,
-                limit: searchLimit,
+                limit,
+                indexName: this.config.vectorIndexName,
                 minSimilarity,
                 entityTypes: options.entityTypes,
                 domain: options.domain,
@@ -3112,24 +3078,16 @@ export class Neo4jStorageProvider implements StorageProvider {
               },
               this.txConfig.timeout
             );
+            let { complete } = nearest;
 
             logger.debug(
-              `Neo4jStorageProvider: Direct vector search found ${nearest.length} results`
+              `Neo4jStorageProvider: Direct vector search found ${nearest.found.length} results`
             );
 
-            if (nearest.length > 0) {
-              // Convert to EntityData objects with similarity scores
-              const vectorSearchResults = nearest.map(({ name, entityType, score }) => ({
-                id: name,
-                similarity: score,
-                metadata: { entityType, searchMethod: 'vector' },
-              }));
-
-              const entityPromises = vectorSearchResults.map(async result => {
-                return this.getEntity(result.id);
-              });
-
-              const entities = (await Promise.all(entityPromises)).filter(Boolean);
+            if (nearest.found.length > 0) {
+              let entities: Entity[] = nearest.found.map(({ properties }) =>
+                this.nodeToEntity(properties)
+              );
 
               diagnostics['stepsTaken'].push({
                 step: 'vectorSearch',
@@ -3138,27 +3096,10 @@ export class Neo4jStorageProvider implements StorageProvider {
                 resultsCount: entities.length,
               });
 
-              // If no entities found after filtering, return empty result
-              if (entities.length === 0) {
-                diagnostics['endTime'] = Date.now();
-                diagnostics['totalTimeTaken'] = diagnostics['endTime'] - diagnostics['startTime'];
-
-                // Only include diagnostics if DEBUG is enabled
-                const result: KnowledgeGraphWithDiagnostics = { entities: [], relations: [] };
-                if (process.env['DEBUG'] === 'true') {
-                  result.diagnostics = diagnostics;
-                }
-
-                return result;
-              }
-
               // Check if hybrid retrieval is enabled (defaults to true for hybridSearch)
               const enableHybridRetrieval =
                 options.enableHybridRetrieval !== false &&
                 (options.hybridSearch === true || options.hybridSearch === undefined);
-
-              let _finalEntities = entities;
-              let finalEntityNames = entities.map(e => e.name);
 
               if (enableHybridRetrieval) {
                 diagnostics['stepsTaken'].push({
@@ -3171,6 +3112,9 @@ export class Neo4jStorageProvider implements StorageProvider {
                   // Get all relations for the entities
                   const relationsMap = new Map<string, Relation[]>();
                   for (const entity of entities) {
+                    if (Date.now() > deadline) {
+                      throw new Error('Out of time');
+                    }
                     const entityRelations = await this.getEntityRelations(entity.name);
                     relationsMap.set(entity.name, entityRelations);
                   }
@@ -3189,7 +3133,11 @@ export class Neo4jStorageProvider implements StorageProvider {
 
                   // Rerank results
                   const hybridResults = await hybridRetriever.rerank(
-                    vectorSearchResults,
+                    nearest.found.map(({ score }, i) => ({
+                      id: entities[i]?.name ?? '',
+                      similarity: score,
+                      metadata: { entityType: entities[i]?.entityType, searchMethod: 'vector' },
+                    })),
                     entities,
                     relationsMap,
                     query,
@@ -3198,9 +3146,7 @@ export class Neo4jStorageProvider implements StorageProvider {
                     allRelationsResult
                   );
 
-                  // Extract reranked entities (finalEntities used for potential future expansion)
-                  _finalEntities = hybridResults.map(r => r.entity);
-                  finalEntityNames = hybridResults.map(r => r.entity.name);
+                  entities = hybridResults.map(r => r.entity);
 
                   // Add hybrid scores to diagnostics if debug mode
                   if (process.env['DEBUG'] === 'true') {
@@ -3233,15 +3179,16 @@ export class Neo4jStorageProvider implements StorageProvider {
                     error: error instanceof Error ? error.message : String(error),
                   });
                   // Continue with original vector results on error
+                  complete = false;
                 }
               }
 
-              // Get related relations for final entities, re-applying the
-              // ranked order (openNodes does not preserve it) before caching
-              const finalGraph = this.reorderEntitiesByRank(
-                this.keepMatchedVersions(await this.openNodes(finalEntityNames), nearest),
-                finalEntityNames
-              );
+              // The entities as the search found them, in its order, and their relations
+              const finalGraph: KnowledgeGraph = {
+                ...(await this.openNodes(entities.map(({ name }) => name))),
+                entities,
+                total: entities.length,
+              };
 
               diagnostics['endTime'] = Date.now();
               diagnostics['totalTimeTaken'] = diagnostics['endTime'] - diagnostics['startTime'];
@@ -3250,8 +3197,8 @@ export class Neo4jStorageProvider implements StorageProvider {
               const result: KnowledgeGraphWithDiagnostics =
                 process.env['DEBUG'] === 'true' ? { ...finalGraph, diagnostics } : finalGraph;
 
-              // Cache the result if caching enabled
-              if (useCaching) {
+              // Cache it, unless a step failed: the next search may do better
+              if (useCaching && complete) {
                 this.searchCache.set(cacheKey, result);
                 logger.debug('Neo4jStorageProvider: Cached semantic search result', {
                   cacheKey,
@@ -3279,8 +3226,8 @@ export class Neo4jStorageProvider implements StorageProvider {
                 result.diagnostics = diagnostics;
               }
 
-              // Cache the empty result if caching enabled
-              if (useCaching) {
+              // Cache the empty result, unless a step failed
+              if (useCaching && complete) {
                 this.searchCache.set(cacheKey, result);
               }
 
@@ -3316,16 +3263,14 @@ export class Neo4jStorageProvider implements StorageProvider {
         reason: options.queryVector ? 'Vector search failed' : 'No query vector available',
       });
 
-      const textSearchLimit = Math.floor(options.limit ?? 10);
-
       diagnostics['stepsTaken'].push({
         step: 'textSearch',
         timestamp: Date.now(),
         status: 'started',
-        limit: textSearchLimit,
+        limit,
       });
 
-      const textResults = await this.searchNodes(query, { ...options, limit: textSearchLimit });
+      const textResults = await this.searchNodes(query, options);
 
       diagnostics['stepsTaken'].push({
         step: 'textSearch',
