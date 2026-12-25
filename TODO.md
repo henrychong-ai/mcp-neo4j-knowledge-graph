@@ -10,6 +10,8 @@ Open work only. Finished items are in [`docs/archive/2026-todo-history.md`](docs
 - [ ] **Observation text that is not valid JSON.** A read that returns such an entity throws, and a write treats its observations as empty. No version of this server writes such text. If it turns up, treat the text as a single observation.
 - [ ] **Entities without an `id`** (from before versioning) are updated in place by name, which would also match past versions of that name, and they keep their old embedding. Writes since versioning always set an `id`.
 - [ ] **Cached search results can be up to five minutes old.** `add_observations_batch` and `saveGraph` do not clear the search cache, and no server sees the writes of another. The change belongs in the write path, or the cache key has to follow the state of the graph.
+- [ ] **Hybrid scoring reads up to 10,000 entities with their embeddings for each search, and no scorer uses them.** Drop `getAllEntities`, or leave the embedding out.
+- [ ] **Hybrid scoring with a large `limit` blocks the server for seconds.** `GraphTraversalScorer` rebuilds the degrees over up to 10,000 relations for each result. Compute them once for each search.
 - [ ] **`Neo4jVectorStore.search` filters after the index query**, so with a domain it can return fewer results than asked for, and it can return past versions. Only callers of the library reach it; the MCP tools use `findNearestEntities`.
 
 ## Closed without a change

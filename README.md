@@ -782,14 +782,14 @@ Two env knobs govern the reranker, and they mean different things:
 **Filters:** `domain`, `include_null_domain`, `entity_types` and `min_similarity` are part of the vector search, not applied to its result (v2.12.3+). Past versions of an entity take no places, and each name is returned once. The vector search picks the entities; the hybrid score and the reranker only order them.
 
 - **Up to 10,000 live entities match the domain and types** (without a filter: are in the graph): the query is compared with each of them. You get the best `limit` matches, exactly. This takes about 0.1 seconds for 2,500 entities and 0.5 seconds for 10,000 (1,536 dimensions, on a laptop).
-- **More than that:** the vector index offers candidates. It is approximate, and so are its scores, so a better match can be missed, and one very close to `min_similarity` can fall on either side. When too few candidates can be used, the search asks for more, up to 10,000, and then compares the query with every match. An entity that changes during such a search can be missing from that one result.
+- **More than that:** the vector index offers candidates. It is approximate, and so are its scores, so a better match can be missed, and one very close to `min_similarity` can fall on either side. When too few candidates can be used, the search asks for more, up to 10,000, and then compares the query with every match, which needs about 150 bytes of database memory for each name. An entity that changes during such a search can be missing from that one result.
 - **Limit:** 10,000 at most. A higher `limit` is lowered to that.
-- **An entity that changed and waits for its new embedding** is found by its last one. Its rank then comes from its earlier text, but the filters look at its current version, and that is what you get.
+- **An entity that changed and waits for its new embedding** is found by its last one. The vector search then ranks it by its earlier text, but the filters look at its current version, and that is what you get and what the reranker reads.
 - **An entity that never had an embedding** takes no part in a vector search. When that is so for every matching entity, the search goes by text instead.
-- **An entity that is deleted or changed during the search** is left out of that result, which is then not cached.
+- **An entity that is deleted or changed during the search** is left out of that result, which is then not cached. The reranker works after that check.
 - **Time:** the queries of the vector search share `NEO4J_TX_TIMEOUT_MS` as their time limit in the database, and counting and comparing have at most 15 seconds each. Waiting for a connection comes on top. The steps after it, which read relations and compute the hybrid score, have that limit for each of their queries.
-- **When a step fails or ends late**, the result can miss matches or be short. It is not cached, so the next search tries again. When the index is needed, cannot answer, and nothing else was found, the search goes by text instead, which knows the filters but not `min_similarity`.
-- **Neo4j before 5.18** cannot compare. Only the index is asked, for up to 10,000 candidates, so a filtered search can miss matches, an entity that waits for its embedding is not found, and results are not cached.
+- **When a step fails or ends late**, the result can miss matches or be short. It is not cached, so the next search tries again. If nothing was found either, that is no answer: the search goes by text instead, which knows the filters but not `min_similarity`.
+- **Neo4j before 5.18** cannot compare. Only the index is asked, for up to 10,000 candidates, so a filtered search can miss matches, an entity that waits for its embedding is not found, results are not cached, and a search that finds nothing goes by text.
 
 **`min_similarity`:** the threshold applies to **Neo4j's normalised cosine score** — `(cosine + 1) / 2`, so 0.5 ≈ unrelated and 1.0 = identical. The default is **0 (disabled)**. Absolute floors are not meaningful on this scale for typical embedding models: measured with qwen3 embeddings, top-20 scores cluster around 0.71–0.90 for relevant *and* irrelevant queries alike, so any floor that blocks junk also blocks real queries. The parameter is retained per-call for power users (an explicit `0` works).
 
@@ -908,7 +908,7 @@ NEO4J_PASSWORD=your_password
 NEO4J_DATABASE=neo4j
 
 # Vector Search Configuration
-NEO4J_VECTOR_INDEX=entity_embeddings
+NEO4J_VECTOR_INDEX=entity_embeddings   # Must name an existing index: otherwise semantic_search goes by text
 NEO4J_VECTOR_DIMENSIONS=1536
 NEO4J_SIMILARITY_FUNCTION=cosine
 
@@ -1203,7 +1203,7 @@ The adaptive search capabilities provide practical benefits:
 
 1. **Query Versatility**: Users don't need to worry about how to phrase questions - the system adapts to different query types automatically
 
-2. **Failure Resilience**: When the vector search fails, or no matching entity has an embedding yet, the system searches by text without user intervention
+2. **Failure Resilience**: When the vector search fails and finds nothing, or no matching entity has an embedding yet, the system searches by text without user intervention
 
 3. **Performance Efficiency**: By intelligently selecting the optimal search method, the system balances performance and relevance for each query
 
