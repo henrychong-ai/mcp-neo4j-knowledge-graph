@@ -884,15 +884,63 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
       expect(await found(repeated, 0)).toEqual([]);
 
       // The newest version of a name counts, however many other matches lie before it.
-      const [broad, far] = [uniqueName('broad'), uniqueName('far')];
+      const broad = uniqueName('broad');
       await db.executeQuery(
-        `UNWIND [{name: $far, age: 1}] + [i IN range(1, 1500) | {name: $broad + i, age: 1}]
-           + [{name: $far, age: 2}] AS row
-         CREATE (:Entity {id: randomUUID(), name: row.name, entityType: $broad + '-' + row.age,
-           observations: '[]', validFrom: row.age})`,
-        { broad, far }
+        `UNWIND range(1, 2) AS age UNWIND range(1, 1500) AS i
+         CREATE (:Entity {id: randomUUID(), name: $broad + i, entityType: $broad + '-' + age,
+           observations: '[]', validFrom: age})`,
+        { broad }
       );
-      expect(new Map(await found(broad, 100)).get(far)).toBe(`${broad}-2`);
+      const newest = await found(broad, 100);
+      expect(newest).toHaveLength(100);
+      expect(new Set(newest.map(([, version]) => version))).toEqual(new Set([`${broad}-2`]));
+    });
+
+    it('a search by text applies its filters to each live version', async () => {
+      const [name, first] = [uniqueName('types'), uniqueName('domain')];
+      await db.executeQuery(
+        `UNWIND [['old', 1, $first], ['new', 2, null]] AS row
+         CREATE (:Entity {id: randomUUID(), name: $name, entityType: row[0], domain: row[2],
+           observations: '[]', validFrom: row[1]})`,
+        { name, first }
+      );
+      const types = async (options: Record<string, unknown>) =>
+        (await store.searchNodes(name, options)).entities.map(e => e.entityType);
+
+      expect(await types({ entityTypes: ['old'] })).toEqual(['old']);
+      expect(await types({ domain: first })).toEqual(['old']);
+      expect(await types({ includeNullDomain: true })).toEqual(['new']);
+      expect(await types({})).toEqual(['new']);
+    });
+
+    it('a search by text finds an entity that another client changes meanwhile', async () => {
+      const name = uniqueName('meanwhile');
+      await store.createEntities([{ name, entityType: 'test', observations: ['before'] }]);
+      const ask = async () => (await store.searchNodes(name, { entityTypes: ['test'] })).entities;
+      /** As if the change took effect just before the query reads what it has found. */
+      const searchDuring = async (change: string) => {
+        const { executeQuery } = db;
+        const during = vi.spyOn(db, 'executeQuery').mockImplementationOnce((cypher, parameters) => {
+          const last = 'MATCH (e:Entity) WHERE elementId(e) = newest[1]';
+          expect(cypher).toContain(last);
+          const changed = `CALL (newest) { MATCH (old) WHERE elementId(old) = newest[1] ${change} }`;
+          return executeQuery.call(db, cypher.replace(last, `${changed} ${last}`), parameters);
+        });
+        try {
+          return await ask();
+        } finally {
+          during.mockRestore();
+        }
+      };
+
+      expect(
+        await searchDuring(`SET old.validTo = 9000000000000
+          CREATE (:Entity {id: randomUUID(), name: old.name, entityType: 'test',
+            observations: '["after"]'})`)
+      ).toMatchObject([{ name, observations: ['before'], validTo: null }]);
+      expect(await ask()).toMatchObject([{ name, observations: ['after'] }]);
+      // As a write does to one without an id: it then has to match the filters still.
+      expect(await searchDuring("SET old.entityType = 'other'")).toEqual([]);
     });
 
     it('10,001 live versions of 10,000 names: every name, and little memory', async () => {

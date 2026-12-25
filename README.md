@@ -412,7 +412,7 @@ Semantic search queries are automatically cached for improved performance:
 - **Cache Hits**: Sub-millisecond response for repeated queries
 - **Automatic Invalidation**: A write clears the cache of the server that made it (create_entities, add_observations, delete_entities, etc.). Known limit: `add_observations_batch` does not, nor `saveGraph` of the storage provider, which no tool calls, nor a write by another client, so a repeated search can show the state before such a write for up to 5 minutes
 - **Intelligent Keying**: Considers query text, limit, similarity threshold, entity types, domain, and hybrid config
-- **Incomplete results** are not cached (v2.12.3+)
+- **Incomplete results**, and those of a search by text, are not cached (v2.12.3+)
 - **Metrics Integration**: Cache hits/misses tracked via Prometheus (when enabled)
 
 **Performance Impact:**
@@ -637,6 +637,7 @@ The following tools are available to LLM client hosts through the Model Context 
   - Input:
     - `query` (string): Plain text to find, in any letter case. It is not a pattern: `.`, `*`, `|` and brackets stand for themselves (v2.12.1+)
     - `domain` (string, optional): Filter by user-defined domain. Omit to search all domains
+  - Known limit: an entity that another client changes or deletes during the search can be returned as it was just before or, in rare cases when it is changed, be missing
 
 - **open_nodes**
   - Retrieve specific nodes by name
@@ -786,7 +787,7 @@ Two env knobs govern the reranker, and they mean different things:
 - **Limit:** 10,000 at most. A higher `limit` is lowered to that.
 - **An entity that changed and waits for its new embedding** is found by its last one. The vector search then ranks it by its earlier text, but the filters look at its current version, and that is what you get and what the reranker reads.
 - **An entity that never had an embedding** takes no part in a vector search. When that is so for every matching entity, the search goes by text instead.
-- **An entity that is deleted or changed during the search** is left out of that result, which is then not cached. The reranker works after that check.
+- **An entity that is deleted or changed during the search** is left out of that result, which is then not cached. In rare cases the search does not notice that another client changes an entity: it is missing, and the result can be cached. An entity without an `id`, from before versioning, is returned with its new text, or left out if its type or domain changed. The reranker works after that check.
 - **Time:** the queries of the vector search share `NEO4J_TX_TIMEOUT_MS` as their time limit in the database, and counting and comparing have at most 15 seconds each. Waiting for a connection comes on top. The steps after it, which read relations and compute the hybrid score, have that limit for each of their queries.
 - **When a step fails or ends late**, the result can miss matches or be short. It is not cached, so the next search tries again. If nothing was found either, that is no answer: the search goes by text instead, which knows the filters but not `min_similarity`.
 - **Neo4j before 5.18** cannot compare. Only the index is asked, for up to 10,000 candidates, so a filtered search can miss matches, an entity that waits for its embedding is not found, results are not cached, and a search that finds nothing goes by text.

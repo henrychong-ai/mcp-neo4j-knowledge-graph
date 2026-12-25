@@ -424,9 +424,7 @@ describe('Neo4jStorageProvider', () => {
       expect(query).toMatch(
         /WHEN e\.observations IS :: LIST<STRING>\s+THEN any\(o IN e\.observations WHERE o =~ \$query\)/
       );
-      // Not the embedding, and a bound on the rows that repeated names can cost
-      expect(query).toContain('RETURN e {.*, embedding: null} AS properties');
-      expect(Number(parameters?.rows)).toBe(1010);
+      expect(query).toContain('RETURN e {.*, embedding: null, validTo: null} AS properties');
       expect(parameters).toMatchObject({
         query: '(?ius).*a "b".*',
         observationQuery: String.raw`(?ius).*a \\"b\\".*`,
@@ -897,7 +895,7 @@ describe('Neo4jStorageProvider', () => {
       get: (key: string) => {
         if (key === 'properties') return { name, entityType: 'test', observations: '[]' };
         if (key === 'score') return score;
-        return null;
+        return key === 'nodeId' ? name : null;
       },
     });
 
@@ -916,6 +914,10 @@ describe('Neo4jStorageProvider', () => {
       vi.spyOn(storageProvider.getConnectionManager(), 'getSession').mockResolvedValue({
         run,
         close: vi.fn().mockResolvedValue(undefined),
+      } as never);
+      // What the search reads again at the end, in another order
+      vi.spyOn(storageProvider.getConnectionManager(), 'executeQuery').mockResolvedValue({
+        records: records.toReversed(),
       } as never);
       return run;
     };

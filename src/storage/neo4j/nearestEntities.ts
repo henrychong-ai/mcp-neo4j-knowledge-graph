@@ -254,11 +254,11 @@ export async function findNearestEntities(
     const byName = new Map<unknown, NearestEntity>();
     const keepBetter = (entity: NearestEntity): void => {
       const other = byName.get(entity.properties['name']);
-      if (!other || entity.score > other.score) {
+      if (!other || byBest(entity, other) < 0) {
         byName.set(entity.properties['name'], entity);
       }
     };
-    const best = () => [...byName.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+    const best = () => [...byName.values()].sort(byBest).slice(0, limit);
     waiting?.forEach(keepBetter);
 
     const offered = new Set<unknown>();
@@ -297,6 +297,12 @@ export async function findNearestEntities(
     }
   }
   return { found, complete };
+}
+
+/** The order of `BEST_PER_NAME`: by score, then the newest, then by element id. */
+function byBest(a: NearestEntity, b: NearestEntity): number {
+  const validFrom = ({ properties }: NearestEntity) => Number(properties['validFrom'] ?? 0);
+  return b.score - a.score || validFrom(b) - validFrom(a) || (a.nodeId > b.nodeId ? -1 : 1);
 }
 
 function searchError(message: string, code: string): Error {

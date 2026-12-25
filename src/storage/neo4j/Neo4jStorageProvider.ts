@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+
 import { LRUCache } from 'lru-cache';
 import neo4j, { isInt, type Session, type Transaction } from 'neo4j-driver';
 import { v4 as uuidv4 } from 'uuid';
@@ -26,12 +29,6 @@ import { Neo4jConnectionManager } from './Neo4jConnectionManager.js';
 import { Neo4jSchemaManager } from './Neo4jSchemaManager.js';
 import { Neo4jVectorStore } from './Neo4jVectorStore.js';
 import { findNearestEntities, type NearestEntity, searchLimit } from './nearestEntities.js';
-
-/**
- * How many rows a search by text may lose to repeated names before it returns fewer
- * entities than asked for.
- */
-const MAX_REPEATED_ROWS = 1000;
 
 /** Counts how often it was cleared, so that a search can see a write that overtook it. */
 class SearchCache extends LRUCache<string, KnowledgeGraphWithDiagnostics> {
@@ -413,7 +410,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
     // Hash query vector if present (vectors are large, hash them)
     const vectorKey = options.queryVector
-      ? `v:${options.queryVector.length}:${options.queryVector.slice(0, 3).join(',')}`
+      ? createHash('sha256').update(JSON.stringify(options.queryVector)).digest('hex')
       : '';
 
     const parts = [
@@ -805,26 +802,21 @@ export class Neo4jStorageProvider implements StorageProvider {
           END)
         ${entityTypeFilter}
         ${domainFilter}
-        AND e.validTo IS NULL
       `;
 
-      // One entity per name: a name can still have several live versions, left by
-      // writers from before v2.12.0. First the names, in a bounded number of rows, then
-      // for each name the newest live version that matches.
+      // One entity per name, the newest live version that matches: a name can still have
+      // several, left by writers from before v2.12.0. One that another client replaces
+      // before the last step is returned as it was found, rather than missing.
       const searchQuery = `
-        MATCH (e:Entity) WHERE ${isMatch}
-        WITH e LIMIT $rows
-        WITH DISTINCT e.name AS name LIMIT $limit
-        WITH collect(name) AS names
-        MATCH (e:Entity) WHERE e.name IN names AND ${isMatch}
+        MATCH (e:Entity) WHERE ${isMatch} AND e.validTo IS NULL
         WITH e.name AS name, max([coalesce(e.validFrom, 0), elementId(e)]) AS newest
-        MATCH (e:Entity) WHERE elementId(e) = newest[1] AND e.validTo IS NULL
-        RETURN e {.*, embedding: null} AS properties
+        LIMIT $limit
+        MATCH (e:Entity) WHERE elementId(e) = newest[1] AND ${isMatch}
+        RETURN e {.*, embedding: null, validTo: null} AS properties
       `;
       const result = await this.connectionManager.executeQuery(searchQuery, {
         ...parameters,
         limit: neo4j.int(limit),
-        rows: neo4j.int(limit + MAX_REPEATED_ROWS),
       });
       const entities = result.records.map(record => this.nodeToEntity(record.get('properties')));
 
@@ -2875,7 +2867,11 @@ export class Neo4jStorageProvider implements StorageProvider {
           this.txConfig.timeout
         );
         logger.debug(`Neo4jStorageProvider: Direct vector search found ${found.length} results`);
-        return found.map(({ properties, score }) => ({ ...this.nodeToEntity(properties), score }));
+        const { live } = await this.readAgain(found);
+        return found.flatMap(({ properties, score }) => {
+          const entity = live.get(properties['name']);
+          return entity ? [{ ...entity, score }] : [];
+        });
       } finally {
         await session.close();
       }
@@ -2885,24 +2881,37 @@ export class Neo4jStorageProvider implements StorageProvider {
     }
   }
 
-  /** The names of those found entities whose version is still the live one. */
-  private async stillLive(found: NearestEntity[]): Promise<Set<unknown>> {
+  /**
+   * The found entities as they are now, by name, without those that a write has deleted
+   * or replaced since. A write changes one without an `id` in place: it is left out if
+   * its type or domain is another, which the filters may not allow.
+   */
+  private async readAgain(
+    found: NearestEntity[]
+  ): Promise<{ live: Map<unknown, Entity>; changed: boolean }> {
     const { records } = await this.connectionManager.executeQuery(
       `
       MATCH (e:Entity)
       WHERE elementId(e) IN $nodeIds AND e.validTo IS NULL
-      RETURN elementId(e) AS nodeId, e.id AS id
+      RETURN elementId(e) AS nodeId, e {.*, embedding: null} AS properties
       `,
       { nodeIds: found.map(({ nodeId }) => nodeId) }
     );
-    const idOf = new Map(records.map(record => [record.get('nodeId'), record.get('id')]));
-    return new Set(
-      found
-        .filter(({ nodeId, properties }) => {
-          return idOf.has(nodeId) && (idOf.get(nodeId) ?? null) === (properties['id'] ?? null);
-        })
-        .map(({ properties }) => properties['name'])
-    );
+    const now = new Map(records.map(record => [record.get('nodeId'), record.get('properties')]));
+    const live = new Map<unknown, Entity>();
+    let changed = false;
+    for (const { nodeId, properties } of found) {
+      const current = now.get(nodeId);
+      const isSame = (key: string) =>
+        isDeepStrictEqual(current?.[key] ?? null, properties[key] ?? null);
+      if (current && ['id', 'name', 'entityType', 'domain'].every(isSame)) {
+        live.set(properties['name'], this.nodeToEntity(current));
+        changed ||= !isSame('observations');
+      } else {
+        changed = true;
+      }
+    }
+    return { live, changed };
   }
 
   /**
@@ -3221,12 +3230,12 @@ export class Neo4jStorageProvider implements StorageProvider {
                 }
               }
 
-              // The entities as the search found them, in its order, and their relations,
-              // but none that a write has deleted or replaced since
+              // The relations of the entities, and then the entities as they are now, in the
+              // order of the search
               const graph = await this.openNodes(entities.map(({ name }) => name));
-              const live = await this.stillLive(nearest.found);
-              entities = entities.filter(({ name }) => live.has(name));
-              if (entities.length < nearest.found.length) {
+              const { live, changed } = await this.readAgain(nearest.found);
+              entities = entities.flatMap(({ name }) => live.get(name) ?? []);
+              if (changed) {
                 complete = false;
               }
               const finalGraph: KnowledgeGraph = {
@@ -3326,17 +3335,8 @@ export class Neo4jStorageProvider implements StorageProvider {
       diagnostics['endTime'] = Date.now();
       diagnostics['totalTimeTaken'] = diagnostics['endTime'] - diagnostics['startTime'];
 
-      // Prepare result and cache it
-      const result: KnowledgeGraphWithDiagnostics =
-        process.env['DEBUG'] === 'true' ? { ...textResults, diagnostics } : textResults;
-
-      // Cache it if caching is enabled, but not after a failed vector search: the
-      // index may answer the next one.
-      if (useCaching && !options.queryVector && this.searchCache.clears === clearsAtStart) {
-        this.searchCache.set(cacheKey, result);
-      }
-
-      return result;
+      // Not cached: the vector search may answer the next one
+      return process.env['DEBUG'] === 'true' ? { ...textResults, diagnostics } : textResults;
     } catch (error) {
       logger.error('Error performing semantic search in Neo4j', errorCode(error));
       throw error;

@@ -14,11 +14,13 @@ interface Node {
   name: string;
   /** Similarity of its embedding to the query; null when it has none. */
   score: number | null;
-  id: string;
+  /** Null for one from before versioning, which a write changes in place. */
+  id: string | null;
   /** Unlike an id, Neo4j can use it again. */
   nodeId: string;
   entityType: string;
   domain: string | null;
+  observations?: string;
   validFrom: number;
   validTo: number | null;
 }
@@ -79,7 +81,7 @@ describe('vector search', () => {
         .flatMap(({ node, score }) => (score === null ? [] : [{ node, score }]))
         .filter(({ node }) => isMatch(node))
         .filter(({ score }) => !query.includes('score >= $minScore') || score >= Number(minScore))
-        .sort((x, y) => y.score - x.score);
+        .sort((x, y) => y.score - x.score || y.node.validFrom - x.node.validFrom);
       for (const hit of near) {
         if (!byName.has(hit.node.name)) byName.set(hit.node.name, hit);
       }
@@ -180,8 +182,10 @@ describe('vector search', () => {
           (!query.includes('e.entityType IN $entityTypes') ||
             (parameters.entityTypes as string[]).includes(node.entityType))
       );
-      const rows = matching.slice(0, Number(parameters.rows));
-      const names = [...new Set(rows.map(node => node.name))].slice(0, Number(parameters.limit));
+      const names = [...new Set(matching.map(node => node.name))].slice(
+        0,
+        Number(parameters.limit)
+      );
       const newest = names.map(
         name =>
           matching
@@ -194,7 +198,7 @@ describe('vector search', () => {
       return {
         records: live
           .filter(({ nodeId }) => (parameters.nodeIds as string[]).includes(nodeId))
-          .map(({ nodeId, id }) => record({ nodeId, id })),
+          .map(node => record({ nodeId: node.nodeId, id: node.id, properties: { ...node } })),
       };
     }
     const opened = query.includes('RETURN e') && query.includes('e.name IN $names');
@@ -577,20 +581,50 @@ describe('vector search', () => {
       await search(cached);
       expect(steps).toHaveLength(4);
 
-      // The same for a result without entities, and for one of a search by text
+      // The same for a result without entities
       const empty = { ...cached, domain: 'absent' };
-      const byText = { ...cached, queryVector: undefined };
-      for (const options of [empty, byText]) {
-        steps = [];
-        const first = search(options);
-        cache.clear();
-        await first;
-        const once = steps.length;
-        await search(options);
-        expect(steps).toHaveLength(2 * once);
-        await search(options);
-        expect(steps).toHaveLength(2 * once);
+      steps = [];
+      const first = search(empty);
+      cache.clear();
+      await first;
+      const once = steps.length;
+      await search(empty);
+      expect(steps).toHaveLength(2 * once);
+      await search(empty);
+      expect(steps).toHaveLength(2 * once);
+    });
+
+    it.each([
+      ['empty', 'absent', []],
+      ['not empty', 'large', ['by text']],
+    ])(
+      'keeps no search by text, %s, once the query can be embedded',
+      async (_label, domain, texts) => {
+        const generateEmbedding = vi
+          .fn(async () => [1, 2, 3])
+          .mockRejectedValueOnce(new Error('down'));
+        Object.assign(store, {
+          embeddingService: { generateEmbedding, getProviderInfo: () => ({}) },
+        });
+        add('by text', null, { domain: 'large' });
+        const options = { ...cached, queryVector: undefined, domain };
+
+        expect(await names(options)).toEqual(texts);
+        expect(steps).toEqual(['text 10']);
+        add('near', 0.9, { domain });
+        expect(await names(options)).toEqual(['near']);
       }
+    );
+
+    it('tells vectors apart that differ only at the end', async () => {
+      add('a', 0.9);
+      database.dimensions = 4;
+      const vector = (last: number) => ({ ...cached, queryVector: [0, 0, 0, last] });
+      await search(vector(1));
+      await search(vector(-1));
+      expect(steps).toHaveLength(4);
+      await search(vector(1));
+      expect(steps).toHaveLength(4);
     });
 
     it('tells a domain called "all", or types with a comma, from others', async () => {
@@ -649,11 +683,49 @@ describe('vector search', () => {
         if (writes++ > 0) return;
         nodes = nodes.filter(node => node.name !== 'deleted');
         Object.assign(nodes[0] ?? {}, { validTo: 9 });
-        add('replaced', 0.6, { validFrom: 9, entityType: 'new' });
+        const [id, nodeId] = ['id-new', 'node-new'];
+        add('replaced', 0.6, { id, nodeId, validFrom: 9, entityType: 'new' });
       };
 
       expect(await names({ useCache: true })).toEqual(['kept']);
       expect(await names({ useCache: true })).toEqual(['kept', 'replaced']);
+    });
+
+    it('returns what a change in place left, and does not keep that', async () => {
+      const old = { id: null, domain: 'small', observations: '["deleted"]' };
+      add('changed', 0.9, old);
+      add('moved', 0.8, old);
+      let writes = 0;
+      database.beforeRelations = () => {
+        if (writes++ > 0) return;
+        Object.assign(nodes[0] ?? {}, { observations: '["kept"]' });
+        Object.assign(nodes[1] ?? {}, { domain: 'other' });
+      };
+      const options = { useCache: true, domain: 'small' };
+
+      for (const reads of [2, 4, 4]) {
+        const found = await search(options);
+        expect(found.map(e => [e.name, e.observations])).toEqual([['changed', ['kept']]]);
+        expect(steps).toHaveLength(reads);
+      }
+    });
+
+    it('findSimilarEntities leaves out a version that was replaced', async () => {
+      add('replaced', 0.9);
+      add('kept', 0.8);
+      const replacing = async (...query: Parameters<typeof run>) => {
+        const result = await run(...query);
+        if (query[0].includes('vector.similarity.')) {
+          Object.assign(nodes[0] ?? {}, { validTo: 9 });
+        }
+        return result;
+      };
+      Object.assign(store.getConnectionManager(), {
+        getSession: async () => ({ run: replacing, close: async () => {} }),
+      });
+
+      const found = await store.findSimilarEntities([1, 2, 3]);
+      expect(found.map(({ name, score }) => [name, score])).toEqual([['kept', 0.8]]);
     });
 
     it('leaves out an entity whose element id another one has taken over', async () => {
@@ -755,6 +827,24 @@ describe('vector search', () => {
       ]);
     });
 
+    it('of equal versions from different queries, the newest counts', async () => {
+      const place = { domain: 'large' };
+      // The first index query offers only the older one, and too few others.
+      add('twice', 0.9, { ...place, entityType: 'old' });
+      addMany(99, 0.9, { domain: 'other' });
+      add('twice', 0.9, { ...place, entityType: 'new', validFrom: 2 });
+      add('waiting', null, { ...place, validFrom: 1 });
+      add('waiting', 0.9, { validTo: 5 });
+      addMany(10_001, 0.5, place);
+
+      const found = await search({ ...place, limit: 3 });
+      expect(steps).toEqual(['count', 'compare waiting', 'index 100', 'index 1000']);
+      expect(found.slice(0, 2).map(e => [e.name, e.entityType])).toEqual([
+        ['twice', 'new'],
+        ['waiting', 'note'],
+      ]);
+    });
+
     it('a name with several live versions is returned once, as the version that matched', async () => {
       add('twice', 0.8, { entityType: 'first' });
       add('twice', 0.9, { entityType: 'second' });
@@ -782,15 +872,12 @@ describe('vector search', () => {
       ]);
       expect(steps).toEqual(['text 3']);
 
-      // Its newest version, also when that is beyond the rows that names are taken from
+      // Its newest version, however many other matches lie before it
       nodes = [];
       add('twice', 0, { entityType: 'old' });
       addMany(1500, 0);
       add('twice', 0, { entityType: 'new', validFrom: 2 });
       expect((await store.searchNodes('q', { limit: 1 })).entities[0]?.entityType).toBe('new');
-      steps = [];
-      expect((await store.searchNodes('q', { limit: 1 })).entities).toHaveLength(1);
-      expect(steps).toEqual(['text 1']);
     });
   });
 });
