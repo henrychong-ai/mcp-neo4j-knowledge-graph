@@ -7,19 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.12.3] - 2026-12-25
 
+Only searching changes. Nothing is written or stored differently, and no migration is needed.
+
 ### Fixed
 
-- **`semantic_search` with a domain could return few or no results although good matches existed.** The search took the nearest `limit` entities of the whole graph and then dropped those of other domains. It now returns the best `limit` entities of that domain, whenever that many exist. The same holds for `include_null_domain`.
+- **`semantic_search` with a domain could return few or no results although good matches existed.** The search took the nearest `limit` entities of the whole graph and then dropped those of other domains. The filters are now part of the search. The same holds for `include_null_domain`.
 - **`semantic_search` ignored `entity_types` when the vector search worked.** It now applies them, alone or together with a domain.
 - **Past versions of an entity took places in the result.** They keep their embedding, so an entity that changed often could fill the search with its own history, and fewer results came back. This also affected searches without a filter, and `findSimilarEntities` of the storage provider.
-- An entity that still has several live versions, left by writers from before 2.12.0, is returned once by `semantic_search` and `search_nodes`, and no longer takes the place of another. `kg:repair`, or the next write to that entity, merges them.
+- **A vector search that found nothing could still answer with a search by text**, and so return entities below `min_similarity`. The cache refused the empty result, and that counted as a failed search.
+- An entity that still has several live versions, left by writers from before 2.12.0, is returned once by `semantic_search` and `search_nodes`, and no longer takes the place of another. `semantic_search` returns the version that matches best. `kg:repair`, or the next write to that entity, merges them.
+- `semantic_search` read each entity again after the search, so it could return one that another client had just moved to a domain outside the filter. It now returns the version that it found.
+- The search uses the index named in `NEO4J_VECTOR_INDEX`. It always used `entity_embeddings`.
+- A domain called `all`, or an entity type with a comma in it, could get the cached result of another search.
 
 ### Changed
 
-- A search with a domain or entity types that match up to 10,000 entities compares the query with each of them, which is exact. It reads more than an index query does, so on a large domain it can take longer. Other searches use the vector index as before, and ask it for more candidates only when too few can be used.
-- Counting and comparing each stop after 15 seconds, or after `NEO4J_TX_TIMEOUT_MS` if that is shorter. The server then logs a warning, and the result can be short.
-- The comparison needs Neo4j 5.18 or later. On 5.13 to 5.17 a filtered search looks at up to 10,000 candidates from the index.
+- **Up to 10,000 live entities that match the filters are now compared one by one, which is exact.** This also holds for a search without a filter on a graph of that size. Above that, the vector index is used as before, which is approximate, and asked for more only while too few of its candidates can be used.
+- **An entity that changed and waits for its new embedding is found by its last one.** That was so before, because past versions were searched. Now it holds only until the entity has its own embedding, the entity takes one place, and the filters look at its current version. Its rank then still comes from its earlier text. An entity that never had an embedding is not found by a vector search, as before.
+- One vector search ends within `NEO4J_TX_TIMEOUT_MS`, and counting and comparing within 15 seconds each. If a step fails, the server logs a warning and the result can miss matches. Such a result is not cached.
+- `semantic_search` returns at most 10,000 entities. A higher `limit` is lowered to that.
+- Comparing needs Neo4j 5.18 or later. On 5.13 to 5.17 only the index is asked, for up to 10,000 candidates, so a filtered search can miss matches, an entity that waits for its embedding is not found, and results are not cached.
 - Scores keep their scale, so `min_similarity` means the same.
+
+### Known limits
+
+- Search results are cached for up to five minutes. A write clears the cache of the server that made it, except a write by `add_observations_batch`. Until then a repeated search can show the state before such a write, or before a write by another client.
 
 ## [2.12.2] - 2026-12-24
 
