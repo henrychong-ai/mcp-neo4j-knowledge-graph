@@ -18,6 +18,7 @@ import {
 import type { EntityEmbedding } from './types/entity-embedding.js';
 import type { Relation } from './types/relation.js';
 import type { VectorStore } from './types/vector-store.js';
+import { errorCode } from './utils/errorCode.js';
 import { logger } from './utils/logger.js';
 
 // Extended storage provider interfaces for optional methods
@@ -753,7 +754,10 @@ export class KnowledgeGraphManager {
             options.limit
           );
         } catch (error) {
-          logger.error('Provider semanticSearch failed, falling back to basic search', error);
+          logger.error(
+            'Provider semanticSearch failed, falling back to basic search',
+            errorCode(error)
+          );
           return this.applyExplicitLimit(
             await this.storageProvider.searchNodes(query, this.keywordSearchOptions(options)),
             options.limit
@@ -786,7 +790,7 @@ export class KnowledgeGraphManager {
           return results;
         } catch (error) {
           // Log error but fall back to basic search
-          logger.error('Semantic search failed, falling back to basic search', error);
+          logger.error('Semantic search failed, falling back to basic search', errorCode(error));
 
           // Explicitly call searchNodes if available in the provider
           if (this.storageProvider) {

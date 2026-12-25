@@ -1,5 +1,6 @@
 import neo4j, { type Record as Neo4jRecord, type Session } from 'neo4j-driver';
 
+import { errorCode } from '../../utils/errorCode.js';
 import { logger } from '../../utils/logger.js';
 
 /** The most results one search returns. A higher limit is lowered to this. */
@@ -19,12 +20,27 @@ const SIMILARITY_FUNCTIONS: Record<string, string> = {
   EUCLIDEAN: 'vector.similarity.euclidean',
 };
 
-/** A name can still have several live versions, from before v2.12.0: keep the best. */
+/**
+ * A name can still have several live versions, from before v2.12.0: keep the best.
+ * The aggregation comes before any sort: it lets go of the embeddings, which a sort
+ * would keep in memory, 12 KB for each entity.
+ */
 const BEST_PER_NAME = `
-  WITH node, score ORDER BY score DESC LIMIT ${MAX_COMPARED}
-  WITH node.name AS name, collect({ node: node, score: score })[0] AS best
-  WITH best.node AS node, best.score AS score ORDER BY score DESC LIMIT $limit
-  RETURN node {.*, embedding: null} AS properties, score`;
+  WITH node.name AS name, max([score, elementId(node)]) AS best
+  WITH best ORDER BY best[0] DESC LIMIT $limit
+  MATCH (node) WHERE elementId(node) = best[1]
+  RETURN node {.*, embedding: null} AS properties, best[1] AS nodeId, best[0] AS score
+  ORDER BY score DESC`;
+
+/**
+ * The embedding to compare an entity by: its own, or while it has none, that of its
+ * latest past version that has one.
+ */
+const STORED = `coalesce(node.embedding, COLLECT {
+        MATCH (past:Entity {name: node.name})
+        WHERE node.embedding IS NULL AND past.validTo IS NOT NULL AND past.embedding IS NOT NULL
+        RETURN past.embedding ORDER BY past.validTo DESC LIMIT 1
+      }[0])`;
 
 export interface NearestEntitiesQuery {
   vector: number[];
@@ -40,6 +56,8 @@ export interface NearestEntitiesQuery {
 export interface NearestEntity {
   /** The live version, as stored, without its embedding. */
   properties: Record<string, unknown>;
+  /** Element id of that version. Neo4j can use it again once the version is deleted. */
+  nodeId: string;
   score: number;
 }
 
@@ -61,11 +79,17 @@ export function searchLimit(limit: number): number {
  *   ask it for more, step by step, while too few can be used, and then compare every
  *   match after all. The index is approximate, so it can miss a better match.
  *
- * All queries together end within `timeout` ms.
+ * Above 10,000, the entities that wait and the others are read one after the other, so
+ * one that changes in between can be missing from that one result.
  *
- * @returns The entities, and whether the search did all of the above. It cannot when
- *   a step runs out of time, or before Neo4j 5.18, which has no similarity functions.
- * @throws When the vector index is needed and cannot answer
+ * Each query gets what is left of `timeout` ms as its limit in the database. Waiting
+ * for a connection is outside that.
+ *
+ * @returns The entities, and whether the search did all of the above, in time. It
+ *   cannot before Neo4j 5.18, which has no similarity functions. An empty result is
+ *   not complete either while a matching entity has no embedding to compare.
+ * @throws When nothing was found and that says nothing: the vector index was needed and
+ *   could not answer, or no matching entity has an embedding to compare
  */
 export async function findNearestEntities(
   session: Session,
@@ -96,6 +120,7 @@ export async function findNearestEntities(
   }
   const isMatch = conditions.join(' AND ');
 
+  let complete = true;
   const deadline = Date.now() + timeout;
   const run = async (
     cypher: string,
@@ -104,13 +129,16 @@ export async function findNearestEntities(
   ): Promise<Neo4jRecord[]> => {
     const left = Math.min(longest, deadline - Date.now());
     if (left <= 0) {
-      throw new Error('Vector search: out of time');
+      throw searchError('Vector search: out of time', 'OutOfTime');
     }
-    return (await session.run(cypher, { ...parameters, ...more }, { timeout: left })).records;
+    const result = await session.run(cypher, { ...parameters, ...more }, { timeout: left });
+    if (Date.now() > deadline) {
+      complete = false;
+    }
+    return result.records;
   };
 
-  /** Exact scores of every match, or of those that wait for an embedding. */
-  const compare = async (which: 'all' | 'waiting'): Promise<NearestEntity[]> => {
+  const readScoring = async (): Promise<{ similarity: string; isUsable: string }> => {
     const [index] = await run(
       'SHOW VECTOR INDEXES YIELD name, options WHERE name = $indexName',
       { indexName },
@@ -122,7 +150,7 @@ export async function findNearestEntities(
       SIMILARITY_FUNCTIONS[String(indexConfig['vector.similarity_function']).toUpperCase()];
     const dimensions = indexConfig['vector.dimensions'];
     if (!similarity || (dimensions != null && Number(dimensions) !== vector.length)) {
-      throw new Error(`the index ${indexName} does not exist, or not for this vector`);
+      throw searchError('Vector search: no such index for this vector', 'NoUsableIndex');
     }
     // The functions refuse a vector of another size, and cosine one of zeros only,
     // and one would fail the query. The index leaves those out, and so does this.
@@ -130,15 +158,19 @@ export async function findNearestEntities(
       similarity === SIMILARITY_FUNCTIONS['COSINE']
         ? 'size(stored) = $dimensions AND any(x IN stored WHERE x <> 0)'
         : 'size(stored) = $dimensions';
+    return { similarity, isUsable };
+  };
+  let scoring: ReturnType<typeof readScoring> | undefined;
+
+  /** Exact scores of every match, or of those that wait for an embedding. */
+  const compare = async (which: 'all' | 'waiting'): Promise<NearestEntity[]> => {
+    scoring ??= readScoring();
+    const { similarity, isUsable } = await scoring;
     const records = await run(
       `
       MATCH (node:Entity)
       WHERE ${isMatch} ${which === 'waiting' ? 'AND node.embedding IS NULL' : ''}
-      WITH node, coalesce(node.embedding, COLLECT {
-        MATCH (past:Entity {name: node.name})
-        WHERE node.embedding IS NULL AND past.validTo IS NOT NULL AND past.embedding IS NOT NULL
-        RETURN past.embedding ORDER BY past.validTo DESC LIMIT 1
-      }[0]) AS stored
+      WITH node, ${STORED} AS stored
       WITH node, CASE WHEN ${isUsable} THEN ${similarity}(stored, $embedding) END AS score
       WHERE score >= $minScore
       ${BEST_PER_NAME}
@@ -154,7 +186,7 @@ export async function findNearestEntities(
       `
       CALL db.index.vector.queryNodes($indexName, $candidates, $embedding)
       YIELD node, score
-      WHERE score >= $minScore AND ${isMatch}
+      WHERE node:Entity AND score >= $minScore AND ${isMatch}
       ${BEST_PER_NAME}
       `,
       { indexName, candidates: neo4j.int(candidates) }
@@ -162,12 +194,31 @@ export async function findNearestEntities(
     return records.map(toNearestEntity);
   };
 
-  let complete = true;
+  /** How many entities match, and how many of them can be compared with the query. */
+  const countUsable = async (): Promise<{ matches: number; usable: number }> => {
+    scoring ??= readScoring();
+    const { isUsable } = await scoring;
+    const [counted] = await run(
+      `
+      MATCH (node:Entity)
+      WHERE ${isMatch}
+      WITH ${STORED} AS stored
+      RETURN count(*) AS matches, count(CASE WHEN ${isUsable} THEN 1 END) AS usable
+      `,
+      { dimensions: neo4j.int(vector.length) },
+      COMPARE_TIMEOUT_MS
+    );
+    return {
+      matches: Number(counted?.get('matches') ?? 0),
+      usable: Number(counted?.get('usable') ?? 0),
+    };
+  };
+
   /** What to do when a step fails: go on, with less. */
   const without =
     (step: string) =>
     (error: unknown): null => {
-      logger.warn(`Vector search: could not ${step}`, error);
+      logger.warn(`Vector search: could not ${step}`, errorCode(error));
       complete = false;
       return null;
     };
@@ -182,57 +233,80 @@ export async function findNearestEntities(
     {},
     COMPARE_TIMEOUT_MS
   ).then(records => Number(records[0]?.get('matches')), without('count the matching entities'));
-
   const fewMatches = matches !== null && matches <= MAX_COMPARED;
-  if (fewMatches) {
-    const compared = await compare('all').catch(without('compare the matching entities'));
-    if (compared) {
-      return { found: compared, complete };
-    }
-  }
 
-  // The index can only offer entities that have an embedding of their own.
-  const waiting = fewMatches
-    ? null
-    : await compare('waiting').catch(without('compare the entities that wait for an embedding'));
-  let offered: NearestEntity[] = [];
-  for (const candidates of INDEX_STEPS.filter(size => size >= limit)) {
-    try {
-      offered = await askIndex(candidates);
-    } catch (error) {
-      if (offered.length === 0) {
-        throw error;
+  const search = async (): Promise<NearestEntity[]> => {
+    const compareAll = () => compare('all').catch(without('compare the matching entities'));
+    if (fewMatches) {
+      const compared = await compareAll();
+      if (compared) {
+        return compared;
       }
-      without('ask the index for more')(error);
-      break;
     }
-    if (offered.length >= limit) {
-      return { found: best(offered, waiting ?? [], limit), complete };
-    }
-  }
 
-  const compared = fewMatches
-    ? null
-    : await compare('all').catch(without('compare the matching entities'));
-  if (compared) {
-    return { found: compared, complete };
+    // The index can only offer entities that have an embedding of their own.
+    const waiting = fewMatches
+      ? null
+      : await compare('waiting').catch(without('compare the entities that wait for an embedding'));
+    const offered = new Map<unknown, NearestEntity>();
+    /** What the index offers was read later, so it comes before what waited. */
+    const best = () => {
+      const all = new Map((waiting ?? []).map(entity => [entity.properties['name'], entity]));
+      for (const [name, entity] of offered) {
+        all.set(name, entity);
+      }
+      return [...all.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+    };
+    let indexError: unknown;
+    for (const candidates of INDEX_STEPS.filter(size => size >= limit)) {
+      try {
+        for (const entity of await askIndex(candidates)) {
+          offered.set(entity.properties['name'], entity);
+        }
+      } catch (error) {
+        without('ask the vector index')(error);
+        indexError = error;
+        break;
+      }
+      if (offered.size >= limit) {
+        return best();
+      }
+    }
+
+    const compared = fewMatches ? null : await compareAll();
+    if (compared) {
+      return compared;
+    }
+    complete = false;
+    const found = best();
+    if (found.length === 0 && indexError) {
+      throw indexError;
+    }
+    logger.warn(`Vector search: found ${found.length} of ${limit}; there may be more matches`);
+    return found;
+  };
+
+  const found = await search();
+  if (found.length === 0 && matches !== 0) {
+    const counted = await countUsable().catch(without('count the entities with an embedding'));
+    if (counted && counted.usable < counted.matches) {
+      complete = false;
+      if (counted.usable === 0) {
+        throw searchError('Vector search: no matching entity has an embedding', 'NoEmbeddings');
+      }
+    }
   }
-  const found = best(offered, waiting ?? [], limit);
-  logger.warn(`Vector search: found ${found.length} of ${limit}; there may be more matches`);
-  return { found, complete: false };
+  return { found, complete };
 }
 
-/** Best first, and each name once. */
-function best(offered: NearestEntity[], waiting: NearestEntity[], limit: number): NearestEntity[] {
-  const byName = new Map<unknown, NearestEntity>();
-  for (const entity of [...offered, ...waiting].sort((a, b) => b.score - a.score)) {
-    if (!byName.has(entity.properties['name'])) {
-      byName.set(entity.properties['name'], entity);
-    }
-  }
-  return [...byName.values()].slice(0, limit);
+function searchError(message: string, code: string): Error {
+  return Object.assign(new Error(message), { code });
 }
 
 function toNearestEntity(record: Neo4jRecord): NearestEntity {
-  return { properties: record.get('properties'), score: record.get('score') };
+  return {
+    properties: record.get('properties'),
+    nodeId: record.get('nodeId'),
+    score: record.get('score'),
+  };
 }

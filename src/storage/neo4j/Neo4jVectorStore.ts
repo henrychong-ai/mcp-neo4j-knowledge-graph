@@ -2,6 +2,7 @@ import neo4j from 'neo4j-driver';
 
 import { getVersioningConfig } from '../../config/versioning.js';
 import type { VectorStore, VectorSearchResult } from '../../types/vector-store.js';
+import { errorCode } from '../../utils/errorCode.js';
 import { logger } from '../../utils/logger.js';
 
 import type { Neo4jConnectionManager } from './Neo4jConnectionManager.js';
@@ -74,7 +75,7 @@ export class Neo4jVectorStore implements VectorStore {
 
       this.initialized = true;
     } catch (error) {
-      logger.error('Failed to initialize Neo4j vector store', error);
+      logger.error('Failed to initialize Neo4j vector store', errorCode(error));
       throw error;
     }
   }

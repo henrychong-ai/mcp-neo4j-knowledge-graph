@@ -378,8 +378,14 @@ export async function handleCallToolRequest(
         const hybridSearch = normaliseBooleanInput(args['hybrid_search']);
         const searchOptions = {
           limit: args['limit'] as number | undefined,
-          minSimilarity: args['min_similarity'] as number | undefined,
-          entityTypes: args['entity_types'] || [],
+          minSimilarity:
+            typeof args['min_similarity'] === 'string'
+              ? Number(args['min_similarity'])
+              : (args['min_similarity'] as number | undefined),
+          entityTypes:
+            typeof args['entity_types'] === 'string' && args['entity_types']
+              ? [args['entity_types']]
+              : args['entity_types'] || [],
           hybridSearch: hybridSearch === undefined ? true : hybridSearch,
           semanticWeight: args['semantic_weight'] || 0.6,
           semanticSearch: true,

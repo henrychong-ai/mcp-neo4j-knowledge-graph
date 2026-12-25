@@ -697,6 +697,21 @@ describe('validation is a gate, not a transform', () => {
     expect(manager.searchNodes).toHaveBeenCalledWith(42, expect.objectContaining({ domain: null }));
   });
 
+  it('reads one string as a list of one type, and a numeric string as a number', async () => {
+    const manager = createMockManager();
+
+    await callTool(
+      'semantic_search',
+      { query: 'q', entity_types: 'person', min_similarity: '0.5' },
+      manager
+    );
+
+    expect(manager.search).toHaveBeenCalledWith(
+      'q',
+      expect.objectContaining({ entityTypes: ['person'], minSimilarity: 0.5 })
+    );
+  });
+
   it('accepts any value for advertised keys that cannot change the outcome', async () => {
     const manager = createMockManager();
 
@@ -1100,13 +1115,13 @@ describe('wrong-typed optional values that are still rejected', () => {
     ],
     [
       'semantic_search',
-      { query: 'q', entity_types: 'person' },
-      'entity_types: Invalid input: expected array, received string',
+      { query: 'q', entity_types: { type: 'person' } },
+      'entity_types: Invalid input: expected a list of strings, or one string',
     ],
     [
       'semantic_search',
-      { query: 'q', min_similarity: '0.5' },
-      'min_similarity: Invalid input: expected number, received string',
+      { query: 'q', min_similarity: 'high' },
+      'min_similarity: Invalid input: expected number',
     ],
     [
       'create_relations',

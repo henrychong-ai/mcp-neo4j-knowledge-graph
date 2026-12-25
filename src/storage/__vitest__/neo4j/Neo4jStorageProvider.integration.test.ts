@@ -2,6 +2,7 @@
  * Storage rules checked against a real Neo4j. Mocked tests can only check the
  * Cypher text; both production data faults (v2.9.0) were in what it did.
  */
+import neo4j from 'neo4j-driver';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -799,17 +800,24 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
       await db.executeQuery('MATCH (e:Entity {name: $short}) SET e.embedding = [1.0]', { short });
 
       expect(await search({ domain: odd })).toEqual([good]);
+      // By comparing: a failed comparison would leave this to the index, incomplete.
+      const { found, complete } = await nearest({ domain: odd });
+      expect(found.map(e => e.name)).toEqual([good]);
+      expect(complete).toBe(true);
     });
 
     it('returns a name with several live versions once, as the version that matched', async () => {
       const [twice, twiceDomain] = [uniqueName('twice'), uniqueName('domain')];
       await add([
-        { name: twice, cosine: 0.5, domain: twiceDomain, type: 'first' },
+        // The weaker first, so that the order of creation gives the wrong answer
         { name: twice, cosine: 0.4, domain: twiceDomain, type: 'second' },
+        { name: twice, cosine: 0.5, domain: twiceDomain, type: 'first' },
         { name: `${twice}-z`, cosine: 0.3, domain: twiceDomain },
       ]);
 
       expect(await search({ domain: twiceDomain, limit: 2 })).toEqual([twice, `${twice}-z`]);
+      const best = await nearest({ domain: twiceDomain, limit: 1 });
+      expect(best.found[0]?.properties['entityType']).toBe('first');
       const { entities } = await store.semanticSearch('q', {
         queryVector: toward,
         domain: twiceDomain,
@@ -818,6 +826,155 @@ describe.skipIf(!liveDatabaseEnabled)('Neo4jStorageProvider (live database)', ()
       expect(entities.map(e => e.entityType)).toEqual(['second']);
       const byText = await store.searchNodes(twice, { domain: twiceDomain, limit: 2 });
       expect(byText.entities.map(e => e.name).toSorted()).toEqual([twice, `${twice}-z`]);
+    });
+
+    it('a search by text returns the newest live version that matches, once', async () => {
+      const shared = uniqueName('by-text');
+      const [repeated, single] = [`${shared}-a`, `${shared}-b`];
+      await db.executeQuery(
+        `UNWIND [[$repeated, 1, 'old'], [$repeated, 3, 'new'], [$repeated, 2, 'middle'],
+                 [$single, 1, 'only']] AS row
+         CREATE (:Entity {id: randomUUID(), name: row[0], entityType: row[2],
+           observations: '["repeated text"]', validFrom: row[1]})`,
+        { repeated, single }
+      );
+      const found = async (query: string, limit: number) =>
+        (await store.searchNodes(query, { limit })).entities.map(e => [e.name, e.entityType]);
+
+      expect((await found(shared, 2)).toSorted()).toEqual(
+        [
+          [repeated, 'new'],
+          [single, 'only'],
+        ].toSorted()
+      );
+      expect(await found('repeated text', 1)).toHaveLength(1);
+      expect(await found(repeated, 0)).toEqual([]);
+    });
+
+    it('10,001 live versions of 10,000 names: every name, and little memory', async () => {
+      const [many, prefix] = [uniqueName('many'), uniqueName('many')];
+      const statements: string[] = [];
+      try {
+        // The first name has two live versions, both among the best.
+        await db.executeQuery(
+          `UNWIND range(0, 10000) AS i
+           CREATE (:Entity {id: randomUUID(), name: $prefix + toString(CASE i WHEN 0 THEN 1 ELSE i END),
+             entityType: 'note', domain: $many, observations: '[]', validFrom: 1,
+             embedding: CASE WHEN i < 2 THEN $best ELSE $rest END})`,
+          { many, prefix, best: at(0.9), rest: at(0.5) }
+        );
+        const { found, complete } = await nearest({ domain: many, limit: 10_000 }, cypher => {
+          statements.push(cypher);
+          return cypher;
+        });
+        expect(new Set(found.map(e => e.name)).size).toBe(10_000);
+        expect(complete).toBe(true);
+
+        // Each embedding has 12 KB. A sort that keeps them takes more than 100 MB.
+        const compare = statements.findLast(text => text.includes('vector.similarity'));
+        const profiled = await db.executeQuery(`PROFILE ${compare}`, {
+          domain: many,
+          embedding: toward,
+          minScore: 0,
+          dimensions: neo4j.int(size),
+          limit: neo4j.int(10),
+        });
+        const plan = profiled.summary.profile as { arguments?: Record<string, unknown> } | false;
+        const memory = Number(plan && plan.arguments?.['GlobalMemory']);
+        expect(memory).toBeGreaterThan(0);
+        expect(memory).toBeLessThan(10_000_000);
+      } finally {
+        await db.executeQuery('MATCH (e:Entity {domain: $many}) DELETE e', { many });
+      }
+    }, 120_000);
+
+    it('uses only entities from an index that holds other nodes too', async () => {
+      const [index, label] = ['it_other_index', 'ItOther'];
+      try {
+        await db.executeQuery(`CREATE (:${label} {name: 'it-stranger', embedding: $toward})`, {
+          toward,
+        });
+        await db.executeQuery(
+          `CREATE VECTOR INDEX ${index} FOR (n:${label}) ON (n.embedding) OPTIONS { indexConfig: {
+            \`vector.dimensions\`: ${size}, \`vector.similarity_function\`: 'cosine' } }`,
+          {}
+        );
+        const candidates = async () => {
+          const { records } = await db.executeQuery(
+            'CALL db.index.vector.queryNodes($index, 5, $toward) YIELD node RETURN node',
+            { index, toward }
+          );
+          return records.length;
+        };
+        await expect.poll(candidates, { timeout: 15_000 }).toBe(1);
+        const { found } = await nearest({ indexName: index }, cypher =>
+          noSimilarity(manyMatches(cypher))
+        );
+        expect(found).toEqual([]);
+      } finally {
+        await db.executeQuery(`DROP INDEX ${index} IF EXISTS`, {});
+        await db.executeQuery(`MATCH (n:${label}) DELETE n`, {});
+      }
+    }, 30_000);
+
+    it('entities without an embedding are found by text, and then by their embedding', async () => {
+      const [widget, far] = [uniqueName('widget'), uniqueName('far')];
+      const shop = uniqueName('shop');
+      const hub = new Neo4jStorageProvider({ config: liveDatabaseConfig(), connectionManager: db });
+      const embedding = (cosine: number) => ({
+        vector: at(cosine),
+        model: 'test',
+        lastUpdated: Date.now(),
+      });
+      const found = async (query: string, minSimilarity = 0) =>
+        (
+          await store.semanticSearch(query, { queryVector: toward, domain: shop, minSimilarity })
+        ).entities.map(e => e.name);
+      await store.createEntities(
+        [widget, far].map(name => ({
+          name,
+          entityType: 'note',
+          observations: ['blue'],
+          domain: shop,
+        }))
+      );
+
+      expect(await found('widget')).toEqual([widget]);
+      // Another client makes the first embedding. This one compares it from then on, and
+      // finds nothing near, which it does not keep while the other entity has none.
+      await hub.updateEntityEmbedding(far, embedding(-0.5));
+      expect(await found('widget')).toEqual([far]);
+      expect(await found('blue', 0.9)).toEqual([]);
+      await hub.updateEntityEmbedding(widget, embedding(0.85));
+      expect(await found('blue', 0.9)).toEqual([widget]);
+    });
+
+    it('leaves out what a write deletes or replaces during the search', async () => {
+      const [gone, moved, kept] = ['gone', 'moved', 'kept'].map(uniqueName);
+      const busy = uniqueName('busy');
+      const writer = new Neo4jStorageProvider({
+        config: liveDatabaseConfig(),
+        connectionManager: db,
+      });
+      await add(
+        [gone, moved, kept].map((name, i) => ({ name, cosine: 0.9 - i / 10, domain: busy }))
+      );
+      await store.createRelations([{ from: gone, to: kept, relationType: 'knows' }]);
+      const options = { queryVector: toward, domain: busy };
+      const openNodes = vi.spyOn(store, 'openNodes').mockImplementationOnce(async opened => {
+        const graph = await writer.openNodes(opened);
+        await writer.deleteEntities([gone]);
+        await writer.updateEntitiesBatch([{ name: moved, domain: `${busy}-2` }]);
+        return graph;
+      });
+
+      const { entities, relations } = await store.semanticSearch('q', options);
+      expect(entities.map(e => e.name)).toEqual([kept]);
+      expect(relations).toEqual([]);
+      expect((await store.semanticSearch('q', options)).entities.map(e => e.name)).toEqual([kept]);
+      // Asked again, because the first result was not kept
+      expect(openNodes).toHaveBeenCalledTimes(2);
+      openNodes.mockRestore();
     });
 
     it('an unfiltered search is not crowded out by past versions', async () => {

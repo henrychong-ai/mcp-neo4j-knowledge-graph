@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { KnowledgeGraphManager } from '../../../KnowledgeGraphManager.js';
 import { Neo4jStorageProvider } from '../../neo4j/Neo4jStorageProvider.js';
+import { findNearestEntities } from '../../neo4j/nearestEntities.js';
 
 interface Node {
   name: string;
@@ -33,6 +34,8 @@ describe('vector search', () => {
     /** The largest number of candidates the index can answer for. */
     canAskIndex: number;
     canReadRelations: boolean;
+    /** Runs before each query that reads relations. */
+    beforeRelations: () => void;
   };
   let store: Neo4jStorageProvider;
 
@@ -76,7 +79,7 @@ describe('vector search', () => {
       return {
         records: [...byName.values()]
           .slice(0, Number(parameters.limit))
-          .map(({ node, score }) => record({ properties: node, score })),
+          .map(({ node, score }) => record({ properties: { ...node }, nodeId: node.id, score })),
       };
     };
 
@@ -118,25 +121,32 @@ describe('vector search', () => {
         ],
       };
     }
+    /** The score to compare a live node by: its own, or that of its latest embedded past. */
+    const stored = (node: Node) =>
+      node.score ??
+      nodes
+        .filter(past => past.name === node.name && past.validTo && past.score !== null)
+        .toSorted((x, y) => Number(y.validTo) - Number(x.validTo))[0]?.score ??
+      null;
+    if (query.includes('AS usable')) {
+      steps.push('count usable');
+      const live = nodes.filter(isMatch);
+      const usable = live.filter(node => stored(node) !== null).length;
+      return { records: [record({ matches: live.length, usable })] };
+    }
     if (/vector\.similarity\.\w+/.test(query)) {
       const onlyWaiting = query.includes(' AND node.embedding IS NULL\n');
       steps.push(onlyWaiting ? 'compare waiting' : 'compare');
       if (!database.canCompare) {
-        throw new Error("Unknown function 'vector.similarity.cosine'");
+        throw Object.assign(new Error('Secret text of an entity'), {
+          code: 'Neo.ClientError.Statement.SyntaxError',
+        });
       }
       const live = nodes.filter(node => node.validTo === null);
       return answer(
         live
           .filter(node => !onlyWaiting || node.score === null)
-          .map(node => ({
-            node,
-            score:
-              node.score ??
-              nodes
-                .filter(past => past.name === node.name && past.validTo && past.score !== null)
-                .toSorted((x, y) => Number(y.validTo) - Number(x.validTo))[0]?.score ??
-              null,
-          }))
+          .map(node => ({ node, score: stored(node) }))
       );
     }
     return { records: [] };
@@ -144,15 +154,36 @@ describe('vector search', () => {
 
   /** The queries that read entities and relations by name, or find entities by text. */
   const executeQuery = async (query: string, parameters: Values = {}) => {
-    if (query.includes('RELATES_TO') && !database.canReadRelations) {
-      throw new Error('The transaction has been terminated');
+    if (query.includes('RELATES_TO')) {
+      database.beforeRelations();
+      // Those of one entity, for the hybrid score
+      if (query.includes('OPTIONAL MATCH') && !database.canReadRelations) {
+        throw new Error('The transaction has been terminated');
+      }
     }
     const live = nodes.filter(node => node.validTo === null);
     let found: Node[] = [];
-    if (query.includes('RETURN e') && query.includes('$observationQuery')) {
+    if (query.includes('$observationQuery')) {
       steps.push(`text ${Number(parameters.limit)}`);
-      found = live.slice(0, Number(parameters.limit));
-    } else if (query.includes('RETURN e') && query.includes('e.name IN $names')) {
+      const newest = new Map<string, Node>();
+      for (const node of live.slice(0, Number(parameters.rows))) {
+        const other = newest.get(node.name);
+        if (!other || node.validFrom > other.validFrom) newest.set(node.name, node);
+      }
+      return {
+        records: [...newest.values()]
+          .slice(0, Number(parameters.limit))
+          .map(node => record({ properties: node })),
+      };
+    }
+    if (query.includes('elementId(e) IN $nodeIds')) {
+      return {
+        records: live
+          .filter(({ id }) => (parameters.nodeIds as string[]).includes(id))
+          .map(({ id }) => record({ nodeId: id, id })),
+      };
+    }
+    if (query.includes('RETURN e') && query.includes('e.name IN $names')) {
       found = live.filter(node => (parameters.names as string[]).includes(node.name));
     }
     return { records: found.map(node => record({ e: { properties: node } })) };
@@ -188,6 +219,7 @@ describe('vector search', () => {
       canCount: true,
       canAskIndex: 10_000,
       canReadRelations: true,
+      beforeRelations: () => {},
     };
     store = new Neo4jStorageProvider({
       config: { vectorIndexName: 'my_index' },
@@ -291,6 +323,37 @@ describe('vector search', () => {
       // When that is not possible, the search still ends.
       database.canCompare = false;
       expect(await search({ domain: 'large' })).toEqual([]);
+      expect(steps.filter(step => step.startsWith('text'))).toEqual([]);
+    });
+
+    it('uses only entities that the index offers, whatever else is in it', async () => {
+      addMany(10_001, 0.5);
+      await search();
+      expect(queries.at(-1)?.query).toMatch(/YIELD node, score\s+WHERE node:Entity AND /);
+    });
+
+    it('returns what waited for its embedding when the index and the comparison fail', async () => {
+      addMany(10_001, 0.5);
+      add('waiting', null);
+      add('waiting', 0.9, { validTo: 5 });
+      database.canAskIndex = 0;
+      const onlyWaiting = ' AND node.embedding IS NULL\n';
+      Object.assign(store.getConnectionManager(), {
+        getSession: async () => ({
+          run: async (...query: Parameters<typeof run>) => {
+            if (query[0].includes('vector.similarity.') && !query[0].includes(onlyWaiting)) {
+              throw new Error('The transaction has been terminated');
+            }
+            return run(...query);
+          },
+          close: async () => {},
+        }),
+      });
+
+      expect(await names({ useCache: true })).toEqual(['waiting']);
+      steps = [];
+      expect(await names({ useCache: true })).toEqual(['waiting']);
+      expect(steps).toEqual(['count', 'compare waiting', 'index 100']);
     });
 
     it('goes on when the matches cannot be counted', async () => {
@@ -313,7 +376,32 @@ describe('vector search', () => {
   });
 
   describe('time', () => {
-    it('all steps together end within the time limit', async () => {
+    it.each([
+      ['in time', 1000, 5000, true],
+      ['after the time limit', 14_000, 70_000, false],
+    ])('a result %s is complete or not', async (_label, each, elapsed, complete) => {
+      addMany(400, 0.9, { domain: 'other' });
+      addMany(10_001, 0.5, { domain: 'large' });
+      let now = 1_000_000;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        const session = {
+          run: async (...query: Parameters<typeof run>) => {
+            now += each;
+            return run(...query);
+          },
+        };
+        const query = { vector: [1, 2, 3], limit: 10, indexName: 'my_index', domain: 'large' };
+        const result = await findNearestEntities(session as never, query, 60_000);
+        expect(result.found).toHaveLength(10);
+        expect(result.complete).toBe(complete);
+        expect(now).toBe(1_000_000 + elapsed);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('a query may use only what is left of the time limit', async () => {
       addMany(10_001, 0.9, { domain: 'other' });
       addMany(10_001, 0.5, { domain: 'large' });
       let now = 1_000_000;
@@ -390,7 +478,7 @@ describe('vector search', () => {
       add('a', 0.2);
       expect(await search({ ...cached, minSimilarity: 0.9 })).toEqual([]);
       expect(await search({ ...cached, minSimilarity: 0.9 })).toEqual([]);
-      expect(steps).toEqual(['count', 'compare']);
+      expect(steps).toEqual(['count', 'compare', 'count usable']);
     });
 
     it('keeps no result of a search in which a step failed', async () => {
@@ -409,10 +497,62 @@ describe('vector search', () => {
     it('keeps no result without its hybrid scores', async () => {
       add('a', 0.9);
       const options = { ...cached, enableHybridRetrieval: true };
-      Object.assign(store, { getEntityRelations: async () => Promise.reject(new Error('down')) });
+      // As when the database fails: the query for the relations of an entity
+      database.canReadRelations = false;
       expect(await names(options)).toEqual(['a']);
       expect(await names(options)).toEqual(['a']);
       expect(steps).toEqual(['count', 'compare', 'count', 'compare']);
+      database.canReadRelations = true;
+      await names(options);
+      await names(options);
+      expect(steps).toHaveLength(6);
+    });
+
+    it('keeps no empty result while a matching entity waits for its first embedding', async () => {
+      add('far', 0.2);
+      add('never embedded', null);
+      const options = { ...cached, minSimilarity: 0.5 };
+      expect(await names(options)).toEqual([]);
+      expect(await names(options)).toEqual([]);
+      const once = ['count', 'compare', 'count usable'];
+      expect(steps).toEqual([...once, ...once]);
+    });
+
+    it('searches by text when no matching entity has an embedding, and does not keep that', async () => {
+      add('embedded', 0.9);
+      add('new', null, { domain: 'new' });
+      const options = { ...cached, domain: 'new' };
+      expect(await names(options)).toEqual(['embedded', 'new']);
+      expect(steps).toEqual(['count', 'compare', 'count usable', 'text 10']);
+      Object.assign(nodes[1] ?? {}, { score: 0.8 });
+      expect(await names(options)).toEqual(['new']);
+    });
+
+    it('keeps no result that a write overtook', async () => {
+      add('a', 0.9);
+      const cache = (store as unknown as { searchCache: { clear: () => void } }).searchCache;
+      database.beforeRelations = () => cache.clear();
+      await search(cached);
+      database.beforeRelations = () => {};
+      await search(cached);
+      expect(steps).toEqual(['count', 'compare', 'count', 'compare']);
+      await search(cached);
+      expect(steps).toHaveLength(4);
+
+      // The same for a result without entities, and for one of a search by text
+      const empty = { ...cached, domain: 'absent' };
+      const byText = { ...cached, queryVector: undefined };
+      for (const options of [empty, byText]) {
+        steps = [];
+        const first = search(options);
+        cache.clear();
+        await first;
+        const once = steps.length;
+        await search(options);
+        expect(steps).toHaveLength(2 * once);
+        await search(options);
+        expect(steps).toHaveLength(2 * once);
+      }
     });
 
     it('tells a domain called "all", or types with a comma, from others', async () => {
@@ -422,6 +562,65 @@ describe('vector search', () => {
       expect(await names({ ...cached, domain: 'all' })).toEqual(['a']);
       expect(await names({ ...cached, entityTypes: ['x', 'y'] })).toEqual([]);
       expect(await names({ ...cached, entityTypes: ['x,y'] })).toEqual(['b']);
+    });
+  });
+
+  it('logs the step and the code of an error, and none of its text', async () => {
+    const lines: string[] = [];
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(line => {
+      lines.push(String(line));
+      return true;
+    });
+    vi.stubEnv('LOG_LEVEL', 'warn');
+    add('a', 0.9);
+    database.canCompare = false;
+    database.canAskIndex = 0;
+    try {
+      await search();
+    } finally {
+      write.mockRestore();
+      vi.unstubAllEnvs();
+    }
+    const log = lines.join('');
+    expect(log).toContain('could not compare the matching entities');
+    expect(log).toContain('Neo.ClientError.Statement.SyntaxError');
+    expect(log).not.toMatch(/Secret|terminated/);
+  });
+
+  describe('a write during the search', () => {
+    it('leaves out an entity that was deleted or replaced, and does not keep the rest', async () => {
+      add('deleted', 0.9);
+      add('replaced', 0.8);
+      add('kept', 0.7);
+      let writes = 0;
+      database.beforeRelations = () => {
+        if (writes++ > 0) return;
+        nodes = nodes.filter(node => node.name !== 'deleted');
+        Object.assign(nodes[0] ?? {}, { validTo: 9 });
+        add('replaced', 0.6, { validFrom: 9, entityType: 'new' });
+      };
+
+      expect(await names({ useCache: true })).toEqual(['kept']);
+      expect(await names({ useCache: true })).toEqual(['kept', 'replaced']);
+    });
+
+    it('takes the version of the index over the one that waited', async () => {
+      addMany(10_001, 0.5);
+      add('changed', null, { validFrom: 5 });
+      add('changed', 0.99, { validTo: 5 });
+      const changing = async (...query: Parameters<typeof run>) => {
+        if (query[0].includes('db.index.vector.queryNodes') && nodes.at(-1)?.validFrom !== 9) {
+          Object.assign(nodes.at(-2) ?? {}, { validTo: 9 });
+          add('changed', 0.71, { validFrom: 9 });
+        }
+        return run(...query);
+      };
+      Object.assign(store.getConnectionManager(), {
+        getSession: async () => ({ run: changing, close: async () => {} }),
+      });
+
+      const [first] = await search();
+      expect(first).toMatchObject({ name: 'changed', validFrom: 9 });
     });
   });
 
@@ -502,7 +701,7 @@ describe('vector search', () => {
         ['b', 'note'],
         ['c', 'note'],
       ]);
-      expect(steps).toEqual(['text 3', 'text 6']);
+      expect(steps).toEqual(['text 3']);
 
       steps = [];
       expect((await store.searchNodes('q', { limit: 1 })).entities).toHaveLength(1);

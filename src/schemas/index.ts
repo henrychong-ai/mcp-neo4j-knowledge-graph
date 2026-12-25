@@ -160,6 +160,10 @@ const numberLike = z.union(
   { error: EXPECTED_NUMBER }
 );
 
+/** A list of strings, or one string for a list of one. The handler makes the list. */
+const EXPECTED_STRINGS = 'Invalid input: expected a list of strings, or one string';
+const stringOrStrings = z.union([z.string(), stringArray], { error: EXPECTED_STRINGS });
+
 /** Free-form object (advertised `type: 'object'`), e.g. relation metadata. */
 const plainObject = z.looseObject({});
 
@@ -435,9 +439,9 @@ export type SearchNodesInput = z.infer<typeof SearchNodesInputSchema>;
  *
  * - `limit`: the manager floors and clamps a finite number and treats anything
  *   else as "no limit given".
- * - `min_similarity`: read as `value ?? 0` and compared with scores in Cypher,
- *   so it must be a number when present.
- * - `entity_types`, `domain`: used only when truthy.
+ * - `min_similarity`: compared with scores in Cypher, so it must be a number, or a
+ *   string that spells one, which the handler converts.
+ * - `entity_types`, `domain`: used only when truthy. One string is one entity type.
  * - `semantic_weight`: only reaches the search cache key.
  * - `hybrid_search`, `include_null_domain`: booleans.
  *
@@ -449,8 +453,8 @@ export type SearchNodesInput = z.infer<typeof SearchNodesInputSchema>;
 export const SemanticSearchInputSchema = z.looseObject({
   query: stringOrNumber,
   limit: anyValue,
-  min_similarity: z.number().nullish(),
-  entity_types: whenTruthy(stringArray),
+  min_similarity: numberLike.nullish(),
+  entity_types: whenTruthy(stringOrStrings),
   hybrid_search: booleanLike,
   semantic_weight: anyValue,
   domain: whenTruthy(z.string()),

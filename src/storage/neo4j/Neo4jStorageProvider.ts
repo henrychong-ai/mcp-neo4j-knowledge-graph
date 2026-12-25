@@ -17,6 +17,7 @@ import type {
 } from '../../types/batch-operations.js';
 import type { EntityEmbedding, SemanticSearchOptions } from '../../types/entity-embedding.js';
 import type { Relation, RelationMetadata } from '../../types/relation.js';
+import { errorCode } from '../../utils/errorCode.js';
 import { logger } from '../../utils/logger.js';
 import type { StorageProvider, SearchOptions, EntitySizeScanRow } from '../StorageProvider.js';
 
@@ -24,7 +25,23 @@ import { type Neo4jConfig, type Neo4jConfigInput, resolveNeo4jConfig } from './N
 import { Neo4jConnectionManager } from './Neo4jConnectionManager.js';
 import { Neo4jSchemaManager } from './Neo4jSchemaManager.js';
 import { Neo4jVectorStore } from './Neo4jVectorStore.js';
-import { findNearestEntities, searchLimit } from './nearestEntities.js';
+import { findNearestEntities, type NearestEntity, searchLimit } from './nearestEntities.js';
+
+/**
+ * How many rows a search by text may lose to repeated names before it returns fewer
+ * entities than asked for.
+ */
+const MAX_REPEATED_ROWS = 1000;
+
+/** Counts how often it was cleared, so that a search can see a write that overtook it. */
+class SearchCache extends LRUCache<string, KnowledgeGraphWithDiagnostics> {
+  clears = 0;
+
+  override clear(): void {
+    this.clears++;
+    super.clear();
+  }
+}
 
 /** Create first versions of new entities, one row per entity. */
 const CREATE_ENTITIES_QUERY = `
@@ -264,7 +281,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
   private vectorStore: Neo4jVectorStore;
   private embeddingService: EmbeddingService | null = null;
-  private searchCache: LRUCache<string, KnowledgeGraphWithDiagnostics>;
+  private searchCache: SearchCache;
 
   /**
    * Transaction configuration applied to EVERY transaction this provider opens.
@@ -349,7 +366,7 @@ export class Neo4jStorageProvider implements StorageProvider {
     }
 
     // Initialize LRU cache for semantic search query results
-    this.searchCache = new LRUCache<string, KnowledgeGraphWithDiagnostics>({
+    this.searchCache = new SearchCache({
       max: 500, // Cache up to 500 unique queries
       ttl: 1000 * 60 * 5, // 5 minute TTL for cache entries
       maxSize: 10_000, // Maximum 10K entities across all cached results
@@ -790,32 +807,21 @@ export class Neo4jStorageProvider implements StorageProvider {
         ${entityTypeFilter}
         ${domainFilter}
         AND e.validTo IS NULL
-        RETURN e
+        WITH e LIMIT $rows
+        WITH e.name AS name, max([coalesce(e.validFrom, 0), elementId(e)]) AS newest
         LIMIT $limit
+        MATCH (e) WHERE elementId(e) = newest[1]
+        RETURN e {.*, embedding: null} AS properties
       `;
 
       // One entity per name: a name can still have several live versions, left by
-      // writers from before v2.12.0. Search again only if they took up places.
-      let entities: ExtendedEntity[];
-      for (let rows = limit; ; rows *= 2) {
-        const { records } = await this.connectionManager.executeQuery(searchQuery, {
-          ...parameters,
-          limit: neo4j.int(rows),
-        });
-        const newest = new Map<string, ExtendedEntity>();
-        for (const record of records) {
-          const entity = this.nodeToEntity(record.get('e').properties);
-          const other = newest.get(entity.name);
-          if (!other || (entity.validFrom ?? 0) > (other.validFrom ?? 0)) {
-            newest.set(entity.name, entity);
-          }
-        }
-        entities = [...newest.values()].slice(0, limit);
-        const noneRepeated = newest.size === records.length;
-        if (noneRepeated || newest.size >= limit || records.length < rows) {
-          break;
-        }
-      }
+      // writers from before v2.12.0. The newest that matches is returned.
+      const result = await this.connectionManager.executeQuery(searchQuery, {
+        ...parameters,
+        limit: neo4j.int(limit),
+        rows: neo4j.int(limit === 0 ? 0 : limit + MAX_REPEATED_ROWS),
+      });
+      const entities = result.records.map(record => this.nodeToEntity(record.get('properties')));
 
       // Get relations between found entities
       const entityNames = entities.map(e => e.name);
@@ -868,7 +874,7 @@ export class Neo4jStorageProvider implements StorageProvider {
         timeTaken,
       };
     } catch (error) {
-      logger.error('Error searching nodes in Neo4j', error);
+      logger.error('Error searching nodes in Neo4j', errorCode(error));
       throw error;
     }
   }
@@ -941,7 +947,7 @@ export class Neo4jStorageProvider implements StorageProvider {
         timeTaken,
       };
     } catch (error) {
-      logger.error('Error opening nodes in Neo4j', error);
+      logger.error('Error opening nodes in Neo4j', errorCode(error));
       throw error;
     }
   }
@@ -2203,8 +2209,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       return relations;
     } catch (error) {
-      logger.error(`Error retrieving relations for entity ${entityName}`, error);
-      return []; // Return empty array on error to allow hybrid retrieval to continue
+      logger.error('Error retrieving relations', errorCode(error));
+      throw error; // Hybrid retrieval then keeps the order of the vector search
     }
   }
 
@@ -2231,8 +2237,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       return entities;
     } catch (error) {
-      logger.error('Error retrieving all entities', error);
-      return []; // Return empty array on error
+      logger.error('Error retrieving all entities', errorCode(error));
+      throw error; // Hybrid retrieval then keeps the order of the vector search
     }
   }
 
@@ -2263,8 +2269,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       return relations;
     } catch (error) {
-      logger.error('Error retrieving all relations', error);
-      return []; // Return empty array on error
+      logger.error('Error retrieving all relations', errorCode(error));
+      throw error; // Hybrid retrieval then keeps the order of the vector search
     }
   }
 
@@ -2869,9 +2875,29 @@ export class Neo4jStorageProvider implements StorageProvider {
         await session.close();
       }
     } catch (error) {
-      logger.error('Error finding similar entities in Neo4j', error);
+      logger.error('Error finding similar entities in Neo4j', errorCode(error));
       return [];
     }
+  }
+
+  /** The names of those found entities whose version is still the live one. */
+  private async stillLive(found: NearestEntity[]): Promise<Set<unknown>> {
+    const { records } = await this.connectionManager.executeQuery(
+      `
+      MATCH (e:Entity)
+      WHERE elementId(e) IN $nodeIds AND e.validTo IS NULL
+      RETURN elementId(e) AS nodeId, e.id AS id
+      `,
+      { nodeIds: found.map(({ nodeId }) => nodeId) }
+    );
+    const idOf = new Map(records.map(record => [record.get('nodeId'), record.get('id')]));
+    return new Set(
+      found
+        .filter(({ nodeId, properties }) => {
+          return idOf.has(nodeId) && (idOf.get(nodeId) ?? null) === (properties['id'] ?? null);
+        })
+        .map(({ properties }) => properties['name'])
+    );
   }
 
   /**
@@ -2894,6 +2920,7 @@ export class Neo4jStorageProvider implements StorageProvider {
         return { entities: [], relations: [], total: 0 };
       }
       options = { ...options, limit };
+      const clearsAtStart = this.searchCache.clears;
 
       // Check if caching is enabled (default: true)
       const useCaching = options.useCache !== false;
@@ -2974,7 +3001,7 @@ export class Neo4jStorageProvider implements StorageProvider {
         } catch (initError) {
           logger.error(
             'Neo4jStorageProvider: Failed to initialize vector store for semantic search',
-            initError
+            errorCode(initError)
           );
           diagnostics['stepsTaken'].push({
             step: 'vectorStoreInitialization',
@@ -3037,7 +3064,7 @@ export class Neo4jStorageProvider implements StorageProvider {
 
           logger.error(
             'Neo4jStorageProvider: Failed to generate query vector for semantic search',
-            embedError
+            errorCode(embedError)
           );
         }
       }
@@ -3170,7 +3197,7 @@ export class Neo4jStorageProvider implements StorageProvider {
                 } catch (error) {
                   logger.error(
                     `Neo4jStorageProvider: Hybrid reranking failed, falling back to vector-only results`,
-                    error
+                    errorCode(error)
                   );
                   diagnostics['stepsTaken'].push({
                     step: 'hybridReranking',
@@ -3183,10 +3210,18 @@ export class Neo4jStorageProvider implements StorageProvider {
                 }
               }
 
-              // The entities as the search found them, in its order, and their relations
+              // The entities as the search found them, in its order, and their relations,
+              // but none that a write has deleted or replaced since
+              const graph = await this.openNodes(entities.map(({ name }) => name));
+              const live = await this.stillLive(nearest.found);
+              entities = entities.filter(({ name }) => live.has(name));
+              if (entities.length < nearest.found.length) {
+                complete = false;
+              }
               const finalGraph: KnowledgeGraph = {
-                ...(await this.openNodes(entities.map(({ name }) => name))),
+                ...graph,
                 entities,
+                relations: graph.relations.filter(({ from, to }) => live.has(from) && live.has(to)),
                 total: entities.length,
               };
 
@@ -3197,8 +3232,8 @@ export class Neo4jStorageProvider implements StorageProvider {
               const result: KnowledgeGraphWithDiagnostics =
                 process.env['DEBUG'] === 'true' ? { ...finalGraph, diagnostics } : finalGraph;
 
-              // Cache it, unless a step failed: the next search may do better
-              if (useCaching && complete) {
+              // Cache it, unless a step failed or a write came in between
+              if (useCaching && complete && this.searchCache.clears === clearsAtStart) {
                 this.searchCache.set(cacheKey, result);
                 logger.debug('Neo4jStorageProvider: Cached semantic search result', {
                   cacheKey,
@@ -3226,17 +3261,15 @@ export class Neo4jStorageProvider implements StorageProvider {
                 result.diagnostics = diagnostics;
               }
 
-              // Cache the empty result, unless a step failed
-              if (useCaching && complete) {
+              // Cache the empty result, unless a step failed or a write came in between
+              if (useCaching && complete && this.searchCache.clears === clearsAtStart) {
                 this.searchCache.set(cacheKey, result);
               }
 
               return result;
             }
           } catch (error) {
-            logger.error(
-              `Neo4jStorageProvider: Direct vector search error: ${error instanceof Error ? error.message : String(error)}`
-            );
+            logger.error('Neo4jStorageProvider: Direct vector search error', errorCode(error));
             diagnostics['stepsTaken'].push({
               step: 'vectorSearch',
               timestamp: Date.now(),
@@ -3248,7 +3281,8 @@ export class Neo4jStorageProvider implements StorageProvider {
           }
         } catch (error) {
           logger.error(
-            `Neo4jStorageProvider: Direct vector search session error: ${error instanceof Error ? error.message : String(error)}`
+            'Neo4jStorageProvider: Direct vector search session error',
+            errorCode(error)
           );
         }
 
@@ -3289,13 +3323,13 @@ export class Neo4jStorageProvider implements StorageProvider {
 
       // Cache it if caching is enabled, but not after a failed vector search: the
       // index may answer the next one.
-      if (useCaching && !options.queryVector) {
+      if (useCaching && !options.queryVector && this.searchCache.clears === clearsAtStart) {
         this.searchCache.set(cacheKey, result);
       }
 
       return result;
     } catch (error) {
-      logger.error('Error performing semantic search in Neo4j', error);
+      logger.error('Error performing semantic search in Neo4j', errorCode(error));
       throw error;
     } finally {
       // Record metrics (cache status 'disabled' until cache is implemented)

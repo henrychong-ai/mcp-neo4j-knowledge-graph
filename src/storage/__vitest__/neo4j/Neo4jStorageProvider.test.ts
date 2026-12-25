@@ -218,7 +218,9 @@ vi.mock('../../neo4j/Neo4jConnectionManager', () => {
             records: [
               {
                 get: vi.fn().mockImplementation(key => {
-                  if (key === 'e') {
+                  if (key === 'properties') {
+                    return { name: 'test-entity', entityType: 'test', observations: '[]' };
+                  } else if (key === 'e') {
                     return {
                       properties: {
                         id: 'test-id',
@@ -422,6 +424,9 @@ describe('Neo4jStorageProvider', () => {
       expect(query).toMatch(
         /WHEN e\.observations IS :: LIST<STRING>\s+THEN any\(o IN e\.observations WHERE o =~ \$query\)/
       );
+      // Not the embedding, and a bound on the rows that repeated names can cost
+      expect(query).toContain('RETURN e {.*, embedding: null} AS properties');
+      expect(Number(parameters?.rows)).toBe(1010);
       expect(parameters).toMatchObject({
         query: '(?ius).*a "b".*',
         observationQuery: String.raw`(?ius).*a \\"b\\".*`,
