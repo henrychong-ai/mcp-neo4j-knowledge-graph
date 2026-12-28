@@ -43,7 +43,7 @@ This repository is public. Maintainer-only operational notes, when present, are 
 | Layer           | Technology                         |
 | --------------- | ---------------------------------- |
 | Runtime         | Node.js >=24 LTS                   |
-| Language        | TypeScript 6.0 (`typescript@~6.0`), ES2024 target |
+| Language        | TypeScript 7.1 (`typescript@~7.1`), ES2024 target |
 | Package Manager | pnpm 12 (pinned in `packageManager`; settings in `pnpm-workspace.yaml`) |
 | Database        | Neo4j 5.13+ (Community/Enterprise) |
 | Protocol        | MCP SDK                            |
@@ -69,9 +69,9 @@ Inline disables, each with its reason: `vitest/require-to-throw-message` on one 
 
 ### TypeScript and tsconfig
 
-**The compiler is pinned to the 6.0 line: `typescript@~6.0`.** npm's `latest` tag is TypeScript 7, so never add `typescript` without the range. `pnpm add -D typescript@~6.0` writes a caret (`^6.0.x`) into `package.json`; put the tilde back by hand and run `pnpm install`. TypeScript 7 passes as a type-check-only lane (`pnpm dlx --package=typescript@^7.0 tsc --noEmit -p tsconfig.json`) but is not the project compiler.
+**The compiler is pinned to the 7.1 line: `typescript@~7.1`.** Add `typescript` only with the range: without it, npm's `latest` decides, and that moves to the next minor on its own. If `pnpm add` writes a caret into `package.json`, put the tilde back by hand and run `pnpm install`. At the move from 6.0.3 to 7.1.2 (2026-12-28) the emitted `.js` and `.d.ts` files were the same, apart from one empty `{}` that 7.1 drops from an import.
 
-**`tsconfig.json` follows the team standard for a Node package emitted with `tsc`.** `strict` plus `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noPropertyAccessFromIndexSignature`, `noImplicitReturns`, `noImplicitOverride`, `noFallthroughCasesInSwitch` and `useUnknownInCatchVariables`; `verbatimModuleSyntax` with `isolatedModules`; `module` and `moduleResolution` `NodeNext`; `target` and `lib` `ES2024` (no DOM types); `types: ["node"]` (TypeScript 6 loads no `@types` package by default); `rootDir` `src`, `outDir` `dist`; `declaration` and `sourceMap`. There is no `paths` alias, because `tsc` does not rewrite an alias in the emitted imports. Tests and the test helpers under `src/**/__test-utils__/` stay excluded from `tsc`, so neither is emitted into `dist/`.
+**`tsconfig.json` follows the team standard for a Node package emitted with `tsc`.** `strict` plus `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noPropertyAccessFromIndexSignature`, `noImplicitReturns`, `noImplicitOverride`, `noFallthroughCasesInSwitch` and `useUnknownInCatchVariables`; `verbatimModuleSyntax` with `isolatedModules`; `module` and `moduleResolution` `NodeNext`; `target` and `lib` `ES2024` (no DOM types); `types: ["node"]` (since TypeScript 6 no `@types` package loads by default); `rootDir` `src`, `outDir` `dist`; `declaration` and `sourceMap`. There is no `paths` alias, because `tsc` does not rewrite an alias in the emitted imports. Tests and the test helpers under `src/**/__test-utils__/` stay excluded from `tsc`, so neither is emitted into `dist/`.
 
 **`declarationMap` stays off, against the template.** A `.d.ts.map` points at the `.ts` file under `src/`, and the package publishes only `dist/` (`files` in `package.json`), so the maps would resolve to nothing for a consumer. Turning the flag on adds one map per source file to the package (66 files as of v2.10.1: 268 packed files against 202). Check `npm pack --dry-run` after any change to the emit options.
 
