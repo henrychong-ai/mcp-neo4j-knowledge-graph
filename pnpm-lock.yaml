@@ -207,13 +207,13 @@ importers:
         version: 18.0.10
       lru-cache:
         specifier: ^11.6.6
-        version: 11.6.6
+        version: 11.6.8
       neo4j-driver:
         specifier: ^6.3.2
         version: 6.3.2
       node-cron:
         specifier: ^4.6.0
-        version: 4.6.0
+        version: 4.7.0
       uuid:
         specifier: ^14.0.3
         version: 14.0.3
@@ -1395,8 +1395,8 @@ packages:
     engines: {node: '>=22.22.1'}
     hasBin: true
 
-  lru-cache@11.6.6:
-    resolution: {integrity: sha512-Heyr7jU6mBSH7OHibrSrq9YqnGbWmIoYpJgGwhht+5bKBRHK1yPNf/OFk+1MnWTewID1IoALBqctcte5zvu/Kw==}
+  lru-cache@11.6.8:
+    resolution: {integrity: sha512-i5hM0ZXY5JtjWdztpdosleuUR+K6aeGoSVFH/Z7lDjIqUnnBtE/2HtDUvlunLvWM1o/iGRUmjzV6mN1iDgtCyA==}
     engines: {node: 20 || >=22}
 
   magic-string@1.5.2:
@@ -1475,8 +1475,8 @@ packages:
   nice-try@1.0.5:
     resolution: {integrity: sha512-1nh45deeb5olNY7eX82BkPO7SSxR5SSYJiPTrTdFUVYwAl8CKMA5N9PjTYkHiRjisVcxcQ1HXdLhx2qxxJzLNQ==}
 
-  node-cron@4.6.0:
-    resolution: {integrity: sha512-Si/bzYiKRHOB8/a99T2+SDGN582ONDMSTlJr5oCkT6GtnqPjZ2s10eoQRYkW9ZHwjVxONL+W8Fb+qR0AHMQsdg==}
+  node-cron@4.7.0:
+    resolution: {integrity: sha512-5VidKgKMA0+88wqrMgR+wKddlLdiv8KyCyJf4oRjPpFvrPtXmqGHgRsKdE33FFyLpbB1U8Vl2kbii4I2aJs4Ew==}
     engines: {node: '>=20'}
 
   npm-run-path@2.0.2:
@@ -2747,7 +2747,7 @@ snapshots:
     optionalDependencies:
       yaml: 2.9.1
 
-  lru-cache@11.6.6: {}
+  lru-cache@11.6.8: {}
 
   magic-string@1.5.2:
     dependencies:
@@ -2813,7 +2813,7 @@ snapshots:
 
   nice-try@1.0.5: {}
 
-  node-cron@4.6.0: {}
+  node-cron@4.7.0: {}
 
   npm-run-path@2.0.2:
     dependencies:
